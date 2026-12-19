@@ -1577,16 +1577,20 @@ async function main() {
     console.log('');
     console.log(`  最新交易日：${snapshot?.meta?.latestTradeDate || '—'}  |  自动刷新：交易时段 15s / 非交易时段 5min\n`);
   });
-  // 保持快照预热：没有访客时也在后台刷新，公网隧道首屏就不用等上游抓取。
-  const keepWarm = setInterval(() => {
-    if (pendingRefresh || !snapshot) return;
-    if (Date.now() - lastAttemptAt < 15000) return;
-    const ttl = ttlNow();
-    const age = Date.now() - Date.parse(snapshot.meta.generatedAt);
-    const threshold = ttl > 60000 ? ttl - 60000 : ttl * 0.8;
-    if (age >= threshold) refreshSnapshot(true).catch(() => {});
-  }, 5000);
-  if (typeof keepWarm.unref === 'function') keepWarm.unref();
+  // 保持快照预热：本地/隧道场景下没有访客时也在后台刷新。
+  // Render 等按流量计费的云主机不能空转抓取，云端由页面请求按需刷新，省出站流量。
+  const cloudHosted = Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL);
+  if (!cloudHosted && process.env.TIDE_NO_WARM !== '1') {
+    const keepWarm = setInterval(() => {
+      if (pendingRefresh || !snapshot) return;
+      if (Date.now() - lastAttemptAt < 15000) return;
+      const ttl = ttlNow();
+      const age = Date.now() - Date.parse(snapshot.meta.generatedAt);
+      const threshold = ttl > 60000 ? ttl - 60000 : ttl * 0.8;
+      if (age >= threshold) refreshSnapshot(true).catch(() => {});
+    }, 5000);
+    if (typeof keepWarm.unref === 'function') keepWarm.unref();
+  }
   const shutdown = () => {
     persistConceptCache().finally(() => server.close(() => process.exit(0)));
   };

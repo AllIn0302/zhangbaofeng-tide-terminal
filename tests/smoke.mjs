@@ -58,6 +58,10 @@ await check('GET /api/bootstrap shape & sources', async () => {
   assert.ok(snap.previousPerformance?.avgPct != null, 'yesterday limit-up premium is present');
   assert.equal(snap.previousPerformance.validQuoteCount, snap.previousPerformance.prevCount);
   assert.ok(snap.previousPerformance.quoteError === '', 'premium quote fallback should clear quote error');
+  assert.ok(Number.isFinite(snap.previousPerformance.prevLimitDownCount), 'previous limit-up limit-down count present');
+  assert.ok(Number.isFinite(snap.previousPerformance.brokenCount), 'broken promotion count present');
+  assert.ok(Number.isFinite(snap.previousPerformance.prevZbRepairRate), 'previous broken-board repair rate present');
+  assert.ok(snap.previousPerformance.highestBoard?.name, 'previous highest board present');
   assert.ok(snap.breadth && ['up', 'down', 'flat', 'total', 'upRatio'].every((k) => Number.isFinite(Number(snap.breadth[k]))), 'market breadth present');
   assert.equal(snap.breadth.up + snap.breadth.down + snap.breadth.flat, snap.breadth.total);
   assert.ok(snap.breadth.up > 0 && snap.breadth.down > 0);
@@ -69,6 +73,9 @@ await check('GET /api/bootstrap shape & sources', async () => {
     : r.effectiveDays === 10), 'first-five-day data trimmed and recalculated');
   assert.ok(snap.tenDay.adjustedShort.every((r) => r.effectiveDays >= 2 && r.effectiveDays < 10), 'adjusted short-history rows are marked');
   assert.ok(snap.tenDay.cohesion?.leaders?.length > 0 && snap.tenDay.cohesion.totalHits > 0, 'ten-day cohesion present');
+  assert.ok(Number.isFinite(snap.tenDay.liquidity?.top10Share), 'turnover concentration present');
+  assert.equal(snap.tenDay.style?.boards?.length, 4, 'style rotation boards present');
+  assert.ok(Number.isFinite(snap.tenDay.style?.limit20cm), '20cm limit-up count present');
   assert.ok(snap.history.length === 10, 'ten-day sentiment trace history present');
 });
 
@@ -178,6 +185,9 @@ try {
     assert.ok((await page.locator('.cohesion-row').count()) > 0);
     assert.ok((await page.locator('.decade-head').innerText()).includes(String(snap.breadth.up)));
     assert.ok((await page.locator('.gainer-row').first().innerText()).includes(snap.tenDay.topGainers[0].name));
+    assert.equal(await page.locator('.decade-tone .summary-cell').count(), 12);
+    assert.equal(await page.locator('.style-row').count(), 4);
+    assert.equal(await page.locator('.liq-summary').count(), 1);
     await page.locator('.gainer-row').first().click();
     await page.waitForSelector('.drawer-title');
     assert.ok((await page.locator('.drawer').innerText()).includes('10日涨幅'));

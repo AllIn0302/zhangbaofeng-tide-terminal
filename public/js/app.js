@@ -936,6 +936,8 @@ function renderDecade() {
   const top = td.topGainers || [];
   const coh = td.cohesion || null;
   const sectors = coh?.sectors || [];
+  const liq = td.liquidity || null;
+  const style = td.style || null;
   const windowDates = td.windowDates || [];
   const top1 = top[0] || null;
   const maxSectorHits = Math.max(1, ...sectors.map((x) => x.hits));
@@ -1001,8 +1003,30 @@ function renderDecade() {
     summaryCell('首板晋级率', prev?.firstBoardPromotionRate == null ? '—' : prev.firstBoardPromotionRate.toFixed(1) + '%'),
     summaryCell('连板晋级率', prev?.lianPromotionRate == null ? '—' : prev.lianPromotionRate.toFixed(1) + '%'),
     summaryCell('封板率', s.sealRate == null ? '—' : s.sealRate.toFixed(1) + '%'),
-    summaryCell('大跌≤−7%', s.bigDownCount == null ? '—' : `${s.bigDownCount}<small>只</small>`, 'down'),
+    summaryCell('全市场大跌≤−7%', s.bigDownCount == null ? '—' : `${s.bigDownCount}<small>只</small>`, 'down'),
   ].join('');
+  const highest = prev?.highestBoard || null;
+  const toneExtra = [
+    summaryCell('昨日涨停跌停', prev?.prevLimitDownCount == null ? '—' : `${prev.prevLimitDownCount}<small>只</small>`, prev?.prevLimitDownCount ? 'down' : ''),
+    summaryCell('昨涨停大面≤−7%', prev?.prevBigLossCount == null ? '—' : `${prev.prevBigLossCount}<small>只</small>`, prev?.prevBigLossCount ? 'down' : ''),
+    summaryCell('断板/未晋级', prev?.brokenCount == null ? '—' : `${prev.brokenCount}<small>只</small>`),
+    summaryCell('昨日炸板修复率', prev?.prevZbRepairRate == null ? '—' : prev.prevZbRepairRate.toFixed(1) + '%'),
+    summaryCell('昨日炸板均涨幅', prev?.prevZbAvgPct == null ? '—' : fmtPct(prev.prevZbAvgPct), prev?.prevZbAvgPct == null ? '' : pctClass(prev.prevZbAvgPct)),
+    summaryCell(highest ? `昨日最高板 · ${esc(highest.name)}` : '昨日最高板', highest ? (highest.promoted ? '晋级' : highest.limitDown ? '跌停' : fmtPct(highest.pct)) : '—', highest ? (highest.promoted ? 'up' : highest.limitDown ? 'down' : pctClass(highest.pct)) : ''),
+  ].join('');
+  const liquidityRows = (liq?.top || []).slice(0, 5).map((r, i) => `
+    <button type="button" class="teaser-row" data-action="open-stock" data-code="${esc(r.code)}">
+      <span class="teaser-rank">${String(i + 1).padStart(2, '0')}</span>
+      <span class="teaser-name">${esc(r.name)}<small>${esc(r.code)}</small></span>
+      <b class="teaser-val num">${r.share.toFixed(1)}%</b>
+    </button>`).join('');
+  const styleRows = (style?.boards || []).map((x) => `
+    <div class="style-row">
+      <span class="style-name">${esc(x.name)}</span>
+      <span class="style-track"><i style="width:${clamp(x.upRatio, 0, 100)}%"></i></span>
+      <span class="style-pct num ${pctClass(x.avgPct)}">${fmtPct(x.avgPct)}</span>
+      <span class="style-up">${x.upRatio.toFixed(1)}%</span>
+    </div>`).join('');
 
   return `
     <section class="card panel-card decade-head">
@@ -1050,7 +1074,42 @@ function renderDecade() {
         </div>
       </div>
       <div class="limit-summary">${tone}</div>
+      <div class="limit-summary decade-tone-extra">${toneExtra}</div>
+      <div class="table-foot"><span>首板/连板晋级率分别取昨日各自家数；断板 = 昨日涨停但今日未继续涨停</span></div>
     </section>
+    <div class="overview-row lower">
+      <section class="card panel-card decade-section">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <span class="section-kicker">MONEY FLOW · 资金集中度</span>
+            <h3 class="card-title">成交额前10占了全市场多少</h3>
+            <p class="panel-desc">按腾讯全市场快照成交额统计，观察资金是不是只集中在少数龙头上；不是主力资金流向</p>
+          </div>
+        </div>
+        ${liq ? `<div class="liq-summary">
+          <div class="liq-big">${liq.top10Share.toFixed(1)}<small>%</small></div>
+          <div class="liq-copy"><b>前 10 成交额占比</b><span>前20 ${liq.top20Share.toFixed(1)}% · 前5 ${liq.top5Share.toFixed(1)}%</span></div>
+        </div>
+        <div class="teaser-list">${liquidityRows}</div>
+        <div class="table-foot"><span>展示前 5 名成交额占比</span><span>全市场 ${Number(liq.totalTurnoverWan || 0).toLocaleString('zh-CN')} 万元</span></div>` : '<div class="empty-state"><p>成交额集中度暂不可用。</p></div>'}
+      </section>
+      <section class="card panel-card decade-section">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <span class="section-kicker">STYLE ROTATION · 风格轮动</span>
+            <h3 class="card-title">今天钱在哪个板</h3>
+            <p class="panel-desc">四个板块的简单平均涨跌幅、上涨占比；条形为上涨家数占比</p>
+          </div>
+        </div>
+        ${style ? `<div class="style-list">${styleRows}</div>
+        <div class="style-chips">
+          <span class="chip">20cm 涨停 <b>${style.limit20cm}</b></span>
+          <span class="chip">首板 <b>${style.firstBoardCount}</b></span>
+          <span class="chip">连板 <b>${style.lianCount}</b></span>
+        </div>
+        <div class="table-foot"><span>涨跌幅为板块内个股东简单平均，非指数加权</span></div>` : '<div class="empty-state"><p>风格轮动暂不可用。</p></div>'}
+      </section>
+    </div>
     <div class="overview-row lower">
       <section class="card panel-card decade-section">
         <div class="panel-head">
@@ -1907,6 +1966,9 @@ function renderMethod() {
         <h3>昨日涨停表现</h3>
         <p>取上一交易日涨停池作为样本，用最新行情计算平均涨跌幅、红盘率；<b>晋级率</b> = 昨日涨停且今日仍涨停的只数 ÷ 昨日涨停只数。周末、节假日会自动按最近交易日计算。</p>
         <p><b>首板晋级率</b>与<b>连板晋级率</b>分别以昨日首板、昨日连板的家数作分母；<b>红盘率</b>为昨日涨停样本今日上涨家数占有效样本的比例。海外节点优先用腾讯批量行情计算，取不到时仍保留行情缺失提示，不把缺失当 0。</p>
+        <h3>负反馈、高标与炸板修复</h3>
+        <p><b>昨日涨停跌停</b> = 昨日涨停且今日在跌停池的只数；<b>昨涨停大面</b> = 昨日涨停样本中今日跌幅 ≤−7% 的只数；<b>断板/未晋级</b> = 昨日涨停但今日未继续涨停的只数。它们和溢价、晋级率一起看，能区分普涨修复和局部退潮。</p>
+        <p><b>昨日炸板修复率</b> = 昨日炸板股今日重回涨停池的只数 ÷ 昨日炸板股只数；<b>昨日炸板均涨幅</b> = 昨日炸板股今日涨跌幅的算术平均。<b>昨日最高板</b> = 上一交易日连板高度最高的标的（并列取封单最大者），展示其今日晋级 / 跌停 / 当前涨跌幅。</p>
         <h3>市场广度、成交额与情绪温度</h3>
         <p><b>涨跌家数</b>来自东方财富涨跌分布：按涨跌幅区间汇总为上涨 / 下跌 / 平盘家数，<b>上涨占比</b> = 上涨家数 ÷ 全市场样本家数；<b>大涨</b>、<b>大跌</b>分别指涨幅 ≥7%、跌幅 ≤−7% 的家数。该分布同时用于情绪温度中的「个股涨跌」因子，分数就是上涨占比。</p>
         <p><b>两市成交额</b> = 上证指数成交额 + 深证成指成交额，属于沪深两市口径；较上日变化用两者最近两个交易日的成交额合计计算。成交额和涨跌分布只描述市场宽度，不作为买卖信号。</p>
@@ -1914,6 +1976,9 @@ function renderMethod() {
         <p><b>近10日涨幅榜</b>先取腾讯全市场快照的 <code>zdf_d10</code> 字段作初筛，再检查可能受上市初期影响的新股（20日 / 60日 / 52周涨幅相同的短历史嫌疑票，用日K实际根数确认）。如果10日窗口会碰到该股上市最初 5 个交易日，就剔除这些天的涨幅，以第 5 个交易日收盘价为基准重算（有效交易日 = 上市交易日数 − 5），再统一排序。剔除初5日后有效不足 2 日的暂不入榜；有效不足 10 日的会在行内标注有效天数。当前停牌股剔除。榜单只使用公开行情，不代表推荐。</p>
         <p><b>10日涨停抱团</b>以近10个交易日每日涨停池为样本：同一只股票登上涨停池的天数越多，说明短线资金反复聚焦的持续性越强。展示的「涨停天数」「最高连板」「今日几板」均来自涨停池；「10日涨停样本」是窗口内全部涨停出现次数（同一天同一只只算一次）；<b>抱团集中度</b> = 前10只标的涨停天数之和 ÷ 全部涨停样本次数。它是短线资金关注度的代理指标，不是机构持仓或龙虎榜数据。</p>
         <p><b>10日涨停行业集中度</b>对涨停池的申万行业字段按出现次数汇总；一只股票一天在涨停池计一次，「只」是去重后的股票数。行业归类以东方财富涨停池接口返回的字段为准。</p>
+        <h3>资金集中度与风格轮动</h3>
+        <p><b>资金集中度</b>取腾讯全市场的成交额字段，按全市场成交额降序，统计前 5 / 10 / 20 名成交额占全市场成交额的比重。它看的是资金在少数标的上的集中，不是主力资金净流入。</p>
+        <p><b>风格轮动</b>按证券代码划分沪深主板、创业板、科创板、北交所：展示各板块的个股简单平均涨跌幅、上涨家数占比和成交额占比，以及当日 20cm 涨停、首板、连板数量。平均涨跌幅是等权平均，不是指数加权。</p>
         <h3>主线题材匹配</h3>
         <p>先取同花顺概念热榜，再把每只涨停股的概念标签与热榜题材名做归一化模糊匹配（包含关系或公共前缀），统计「涨停池命中」；同时统计人气榜中含该概念的标的数。热榜没覆盖但涨停池中出现 ≥2 次的概念会补充进表。个股概念来自东方财富 slist 接口，已过滤「昨日涨停」「融资融券」「中报预减」等非题材标签。</p>
       </section>

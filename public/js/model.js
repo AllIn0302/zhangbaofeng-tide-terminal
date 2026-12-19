@@ -706,4 +706,4 @@ export function themeSignal(theme) {
   return { label: '概念共振', cls: 'neutral' };
 }
 
-export const MODEL_VERSION = '1.1.0';
+export const MODEL_VERSION = '1.2.0';

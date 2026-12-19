@@ -1151,13 +1151,14 @@ async function buildHistoryWindow(calendarDates, latestTradeDate, latestPools, c
   return { history, pools, dates, missingDates };
 }
 
-async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZt) {
+async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZt, currentDt = []) {
   const prior = calendarDates.filter((d) => d < latestTradeDate);
   const prevDate = prior.length ? prior[prior.length - 1] : addDaysKey(latestTradeDate, -1);
   try {
     const prev = await fetchPools(prevDate);
     const prevZt = prev.zt || [];
-    const symbols = prevZt.map((x) => x.symbol);
+    const prevZb = prev.zb || [];
+    const symbols = [...new Set([...prevZt, ...prevZb].map((x) => x.symbol))];
     let qmap = new Map();
     let quoteError = '';
     try {
@@ -1166,16 +1167,33 @@ async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZ
       quoteError = err?.message || String(err);
     }
     const validPcts = prevZt.map((x) => qmap.get(x.code)?.pct).filter((v) => v != null && Number.isFinite(v));
+    const pctOf = (x) => {
+      const v = qmap.get(x.code)?.pct;
+      return v != null && Number.isFinite(v) ? v : null;
+    };
+    const lastValid = (list) => list.map(pctOf).filter((v) => v != null);
+    const average = (list) => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : null);
     const avgPct = validPcts.length ? validPcts.reduce((a, b) => a + b, 0) / validPcts.length : null;
     const upCount = validPcts.filter((v) => v > 0).length;
     const downCount = validPcts.filter((v) => v < 0).length;
     const flatCount = validPcts.length - upCount - downCount;
     const currentCodes = new Set((currentZt || []).map((x) => x.code));
+    const currentDtCodes = new Set((currentDt || []).map((x) => x.code));
     const prevFirst = prevZt.filter((x) => (x.lbc || 1) === 1);
     const prevLian = prevZt.filter((x) => (x.lbc || 1) >= 2);
     const promoted = prevZt.filter((x) => currentCodes.has(x.code)).length;
     const firstBoardPromoted = prevFirst.filter((x) => currentCodes.has(x.code)).length;
     const lianPromoted = prevLian.filter((x) => currentCodes.has(x.code)).length;
+    const firstValid = lastValid(prevFirst);
+    const lianValid = lastValid(prevLian);
+    const zbValid = lastValid(prevZb);
+    const ztLimitDown = prevZt.filter((x) => currentDtCodes.has(x.code)).length;
+    const ztBigLoss = validPcts.filter((v) => v <= -7).length;
+    const ztBroken = prevZt.length - promoted;
+    const zbRed = zbValid.filter((v) => v > 0).length;
+    const zbRepair = prevZb.filter((x) => currentCodes.has(x.code)).length;
+    const maxLbc = prevZt.length ? Math.max(...prevZt.map((x) => x.lbc || 0)) : 0;
+    const topBoardRow = prevZt.filter((x) => (x.lbc || 0) === maxLbc).sort((a, b) => (b.fund || 0) - (a.fund || 0))[0] || null;
     return {
       date: prevDate,
       prevCount: prevZt.length,
@@ -1193,6 +1211,26 @@ async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZ
       lianBase: prevLian.length,
       lianPromoted,
       lianPromotionRate: prevLian.length ? round2(lianPromoted / prevLian.length * 100) : null,
+      firstBoardAvgPct: firstValid.length ? round2(average(firstValid)) : null,
+      lianAvgPct: lianValid.length ? round2(average(lianValid)) : null,
+      prevLimitDownCount: ztLimitDown,
+      prevBigLossCount: ztBigLoss,
+      brokenCount: ztBroken,
+      brokenRate: prevZt.length ? round2(ztBroken / prevZt.length * 100) : null,
+      prevZbCount: prevZb.length,
+      prevZbValidCount: zbValid.length,
+      prevZbAvgPct: zbValid.length ? round2(average(zbValid)) : null,
+      prevZbRedRate: zbValid.length ? round2(zbRed / zbValid.length * 100) : null,
+      prevZbRepairCount: zbRepair,
+      prevZbRepairRate: prevZb.length ? round2(zbRepair / prevZb.length * 100) : null,
+      highestBoard: topBoardRow ? {
+        code: topBoardRow.code,
+        name: topBoardRow.name,
+        lbc: topBoardRow.lbc || 0,
+        pct: pctOf(topBoardRow) == null ? null : round2(pctOf(topBoardRow)),
+        promoted: currentCodes.has(topBoardRow.code),
+        limitDown: currentDtCodes.has(topBoardRow.code),
+      } : null,
       quoteError: quoteError || '',
       sample: prevZt.slice(0, 10).map((x) => x.name),
     };
@@ -1430,6 +1468,64 @@ async function buildTenDayGainers(rows, windowDates, latestTradeDate) {
   };
 }
 
+function buildTurnoverConcentration(rows) {
+  const list = rows
+    .map((r) => ({
+      code: String(r.code || '').slice(-6),
+      name: cleanName(r.name),
+      turnover: num(r.turnover),
+      pct: num(r.zdf),
+    }))
+    .filter((x) => x.code && x.turnover > 0)
+    .sort((a, b) => b.turnover - a.turnover);
+  const total = list.reduce((sum, x) => sum + x.turnover, 0);
+  if (!total) return null;
+  const share = (n) => round2(list.slice(0, n).reduce((sum, x) => sum + x.turnover, 0) / total * 100);
+  return {
+    totalTurnoverWan: Math.round(total),
+    top5Share: share(5),
+    top10Share: share(10),
+    top20Share: share(20),
+    top: list.slice(0, 8).map((x) => ({ ...x, share: round2(x.turnover / total * 100) })),
+  };
+}
+
+function buildMarketStyle(rows, currentZt) {
+  const boardOf = (code) => {
+    const c = String(code || '').replace(/^(sh|sz|bj)/i, '');
+    if (/^(4|8|92)/.test(c)) return '北交所';
+    if (/^68[89]/.test(c)) return '科创板';
+    if (/^(300|301)/.test(c)) return '创业板';
+    return '沪深主板';
+  };
+  const boards = new Map();
+  for (const r of rows) {
+    const pct = Number(r.zdf);
+    if (!Number.isFinite(pct)) continue;
+    const name = boardOf(r.code);
+    let b = boards.get(name);
+    if (!b) { b = { name, count: 0, up: 0, down: 0, sumPct: 0, turnover: 0 }; boards.set(name, b); }
+    b.count++;
+    b.sumPct += pct;
+    if (pct > 0) b.up++;
+    else if (pct < 0) b.down++;
+    b.turnover += num(r.turnover);
+  }
+  const totalTurnover = [...boards.values()].reduce((sum, b) => sum + b.turnover, 0) || 1;
+  const ordered = ['沪深主板', '创业板', '科创板', '北交所'];
+  const boardList = ordered.map((name) => boards.get(name)).filter(Boolean).map((b) => ({
+    name: b.name,
+    count: b.count,
+    avgPct: round2(b.sumPct / b.count),
+    upRatio: round2(b.up / b.count * 100),
+    amountShare: round2(b.turnover / totalTurnover * 100),
+  }));
+  const limit20cm = (currentZt || []).filter((x) => Number(x.pct) >= 19.5).length;
+  const zt = currentZt || [];
+  const lian = zt.filter((x) => (x.lbc || 1) >= 2).length;
+  return { boards: boardList, limit20cm, firstBoardCount: zt.length - lian, lianCount: lian };
+}
+
 function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
   const byCode = new Map();
   const bySector = new Map();
@@ -1603,7 +1699,7 @@ async function buildSnapshot(prev = null) {
   // 昨日涨停今日表现
   let previousPerformance = null;
   try {
-    previousPerformance = await buildPreviousPerformance(calendarDates, latestTradeDate, zt);
+    previousPerformance = await buildPreviousPerformance(calendarDates, latestTradeDate, zt, pools.dt || []);
     const prevOk = previousPerformance && previousPerformance.prevCount && previousPerformance.validQuoteCount > 0;
     sourceStatus.previous = {
       status: prevOk ? (previousPerformance.validQuoteCount === previousPerformance.prevCount && !previousPerformance.quoteError ? 'ok' : 'partial') : 'error',
@@ -1641,6 +1737,8 @@ async function buildSnapshot(prev = null) {
     tencentRows = await fetchTencentMarketRows();
     const fresh = await buildTenDayGainers(tencentRows, windowDates, latestTradeDate);
     tenDay = { ...tenDay, ...fresh };
+    tenDay.liquidity = buildTurnoverConcentration(tencentRows);
+    tenDay.style = buildMarketStyle(tencentRows, zt);
     const unknownCount = fresh.excludedUnknownCount || 0;
     sourceStatus.tenDay = {
       status: fresh.topGainers.length === 10 && !unknownCount ? 'ok' : fresh.topGainers.length ? 'partial' : 'error',
@@ -1690,7 +1788,7 @@ async function buildSnapshot(prev = null) {
 
   const monthDay = `${latestTradeDate.slice(4, 6)}-${latestTradeDate.slice(6, 8)}`;
   const meta = {
-    version: '1.1.0',
+    version: '1.2.0',
     generatedAt: startedAt.toISOString(),
     latestTradeDate,
     prevTradeDate,

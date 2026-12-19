@@ -40,6 +40,9 @@ const INDEX_DEFS = [
   { secid: '0.899050', code: '899050', symbol: 'BJ899050', name: '北证50', short: '北证50' },
 ];
 
+// 同花顺公开行情里对应这几个指数的内部代码（北证50暂无公开的同花顺指数行情，会走腾讯/新浪兜底）。
+const THS_INDEX_CODES = { SH000001: '1A0001', SZ399001: '399001', SZ399006: '399006', SH000688: '1B0688' };
+
 const HOT_DEFS = [
   { key: 'ths_h1', short: '同花顺1H', name: '同花顺人气 · 1小时', src: '同花顺', defaultWeight: 10, color: '#e76445' },
   { key: 'ths_24h', short: '同花顺24H', name: '同花顺人气 · 24小时', src: '同花顺', defaultWeight: 40, color: '#e9a23b' },
@@ -836,6 +839,75 @@ async function fetchSinaIndexKline(symbol) {
   return bars;
 }
 
+function parseJsonpPayload(text) {
+  const start = String(text).indexOf('(');
+  const end = String(text).lastIndexOf(')');
+  if (start < 0 || end < start) throw new Error('同花顺返回非 JSONP');
+  return JSON.parse(String(text).slice(start + 1, end));
+}
+
+async function fillIndicesFromThs(indices) {
+  const headers = { 'User-Agent': UA, Referer: 'https://stockpage.10jqka.com.cn/' };
+  await Promise.all(indices.map(async (idx) => {
+    const code = THS_INDEX_CODES[String(idx.symbol || '').toUpperCase()];
+    if (!code) return;
+    const [qRes, kRes] = await Promise.allSettled([
+      fetch(`https://d.10jqka.com.cn/v2/realhead/zs_${code}/last.js`, { headers, signal: AbortSignal.timeout(9000) })
+        .then((r) => { if (!r.ok) throw new Error(`THS HTTP ${r.status}`); return r.text(); })
+        .then(parseJsonpPayload),
+      fetch(`https://d.10jqka.com.cn/v6/line/zs_${code}/01/last.js`, { headers, signal: AbortSignal.timeout(9000) })
+        .then((r) => { if (!r.ok) throw new Error(`THS HTTP ${r.status}`); return r.text(); })
+        .then(parseJsonpPayload),
+    ]);
+    if (qRes.status === 'fulfilled') {
+      const it = qRes.value?.items || {};
+      const price = Number(it['10']);
+      if (Number.isFinite(price) && price > 0) {
+        idx.price = price;
+        idx.pct = Number.isFinite(Number(it['199112'])) ? round2(Number(it['199112'])) : idx.pct;
+        idx.change = Number.isFinite(Number(it['264648'])) ? round2(Number(it['264648'])) : idx.change;
+        idx.amount = Number.isFinite(Number(it['19'])) ? Number(it['19']) : idx.amount;
+        if (it.name) idx.name = String(it.name);
+      }
+    }
+    if (kRes.status === 'fulfilled') {
+      const rows = String(kRes.value?.data || '').split(';').filter(Boolean);
+      const bars = [];
+      let prevClose = null;
+      for (const row of rows) {
+        const p = row.split(',');
+        if (!/^\d{8}$/.test(p[0])) continue;
+        const close = num(p[4]);
+        if (!close) continue;
+        bars.push({
+          date: isoFromKey(p[0]),
+          open: num(p[1]),
+          close,
+          high: num(p[2]),
+          low: num(p[3]),
+          amount: num(p[6]),
+          pct: prevClose ? round2((close - prevClose) / prevClose * 100) : null,
+        });
+        prevClose = close;
+      }
+      if (bars.length) {
+        const recent = bars.slice(-90);
+        idx.bars = recent.slice(-16);
+        idx.dates = recent.map((x) => x.date);
+        idx.spark = idx.bars.map((x) => x.close);
+        idx.klineOk = true;
+        if (idx.price == null) idx.price = recent[recent.length - 1].close;
+        if (idx.pct == null && recent.length > 1) {
+          const last = recent[recent.length - 1];
+          const prev = recent[recent.length - 2];
+          if (prev.close) idx.pct = round2((last.close - prev.close) / prev.close * 100);
+        }
+        if (idx.change == null && recent.length > 1) idx.change = round2(recent[recent.length - 1].close - recent[recent.length - 2].close);
+      }
+    }
+  }));
+}
+
 async function fillIndicesFromTencent(indices) {
   const symbols = indices.map((x) => String(x.symbol || '').toLowerCase());
   const parseNum = (v) => {
@@ -940,6 +1012,9 @@ async function loadIndices() {
       klineOk: bars.length > 0,
     };
   });
+  if (indices.some((x) => x.price == null || !x.klineOk)) {
+    try { await fillIndicesFromThs(indices); } catch {}
+  }
   if (indices.some((x) => x.price == null || !x.klineOk)) {
     try { await fillIndicesFromTencent(indices); } catch {}
   }

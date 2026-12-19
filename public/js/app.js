@@ -96,6 +96,7 @@ const VIEW_META = {
   hot: { eyebrow: 'HOT RANKING', title: '人气热榜', sub: '同花顺、东方财富、雪球四榜合一，自定义你的热度权重' },
   radar: { eyebrow: 'RESONANCE RADAR', title: '共振雷达', sub: '涨停 × 人气，多榜共振与分歧一网打尽' },
   themes: { eyebrow: 'THEME MAP', title: '主线题材', sub: '把概念热度、涨停家数与热榜人气放进同一张地图' },
+  decade: { eyebrow: 'TEN-DAY REVIEW', title: '十日复盘', sub: '近10日涨幅前十、涨停抱团与承接体检' },
   watchlist: { eyebrow: 'MY WATCHLIST', title: '自选观察', sub: '把值得跟踪的标的放进同一个视野' },
   method: { eyebrow: 'METHODOLOGY', title: '数据与方法', sub: '数据口径、指标定义与更新机制，全部透明可查' },
 };
@@ -361,6 +362,7 @@ const NAV_ITEMS = [
   { view: 'hot', label: '人气热榜', ic: 'flame' },
   { view: 'radar', label: '共振雷达', ic: 'radar' },
   { view: 'themes', label: '主线题材', ic: 'layers' },
+  { view: 'decade', label: '十日复盘', ic: 'calendar' },
   { view: 'watchlist', label: '自选观察', ic: 'star' },
   { view: 'method', label: '数据与方法', ic: 'book' },
 ];
@@ -559,12 +561,21 @@ function kpiCard({ label, valueHtml, sub, accent = 'var(--red)', iconName = 'act
   </div>`;
 }
 
+function fmtTurnover(v) {
+  if (v == null || !Number.isFinite(Number(v))) return '—';
+  const n = Number(v);
+  if (n >= 1e12) return (n / 1e12).toFixed(2) + '万亿';
+  if (n >= 1e8) return (n / 1e8).toFixed(0) + '亿';
+  return fmtMoney(n);
+}
+
 function renderOverview() {
   const s = M.stats;
   const sent = M.sentiment;
   const prev = M.previous;
   const meta = M.meta;
   const indices = M.indices || [];
+  const b = M.breadth;
   const factors = sent.factors.map((f) => `
     <div class="factor" data-factor="${esc(f.id)}">
       <div class="factor-head"><span>${esc(f.label)}</span><b>${esc(f.value)}</b></div>
@@ -589,6 +600,16 @@ function renderOverview() {
   const breadthBar = breadthTotal
     ? `<i class="br up" style="width:${upWidth}%"></i><i class="br down" style="width:${downWidth}%"></i>`
     : '<i class="br up" style="width:50%;opacity:.3"></i><i class="br down" style="width:50%;opacity:.3"></i>';
+  const marketBreadthBlock = b ? `
+      <div class="breadth market-breadth">
+        <div class="breadth-label"><span>全市场涨跌家数</span><b><span class="up">${b.up}</span> 涨 / <span class="down">${b.down}</span> 跌</b></div>
+        <div class="breadth-bar">
+          <i class="br up" style="width:${b.up / b.total * 100}%"></i>
+          <i class="br flat" style="width:${b.flat / b.total * 100}%"></i>
+          <i class="br down" style="width:${b.down / b.total * 100}%"></i>
+        </div>
+        <div class="breadth-note"><span>平盘 ${b.flat} · 上涨占比 ${b.upRatio.toFixed(1)}%</span><span>大涨≥7% ${b.bigUp} · 大跌≤−7% ${b.bigDown}</span></div>
+      </div>` : '';
 
   const hero = `
     <article class="hero-card">
@@ -600,7 +621,7 @@ function renderOverview() {
             <span class="regime-pill"><i></i>${esc(sent.label)}</span>
           </div>
         </div>
-        <div class="hero-date"><b>${fmtDateKey(meta.latestTradeDate)}</b>最新收盘 · 六维情绪因子</div>
+        <div class="hero-date"><b>${fmtDateKey(meta.latestTradeDate)}</b>最新收盘 · ${sent.factors.length}维情绪因子</div>
       </div>
       <div class="hero-body">
         <div class="gauge-wrap">${gaugeSvg(sent.score)}</div>
@@ -622,6 +643,7 @@ function renderOverview() {
         <div class="breadth-bar">${breadthBar}</div>
         <div class="breadth-note"><span>涨停占比 ${breadthTotal ? ((s.ztCount / breadthTotal) * 100).toFixed(1) + '%' : '—'}</span><span>红涨绿跌 · A 股口径</span></div>
       </div>
+      ${marketBreadthBlock}
     </aside>
   `;
 
@@ -656,6 +678,16 @@ function renderOverview() {
         label: '人气覆盖', valueHtml: `${s.hotCount}<span class="unit">只</span>`,
         sub: `${M.nLists} 榜去重 · 3榜+ <b>${s.resonanceCount}</b> 只 · 涨停 <b>${s.limitHotCount}</b> 只`,
         accent: 'var(--blue)', iconName: 'flame',
+      })}
+      ${kpiCard({
+        label: '全市场涨跌家数', valueHtml: `<span class="up">${s.breadthUp ?? '—'}</span><span class="dim">/</span><span class="down">${s.breadthDown ?? '—'}</span>`,
+        sub: s.breadthUp != null ? `平盘 ${s.breadthFlat} · 上涨占比 ${s.breadthUpRatio.toFixed(1)}% · 大跌≤−7% <b>${s.bigDownCount}</b>` : '涨跌分布暂不可用',
+        accent: 'var(--blue)', iconName: 'activity',
+      })}
+      ${kpiCard({
+        label: '两市成交额', valueHtml: `${fmtTurnover(s.marketAmount)}`,
+        sub: s.marketAmountDeltaPct != null ? `较上日 <b class="${s.marketAmountDeltaPct >= 0 ? 'up' : 'down'}">${s.marketAmountDeltaPct >= 0 ? '+' : ''}${s.marketAmountDeltaPct.toFixed(1)}%</b> · 上证 + 深证成交额` : '上证 + 深证成交额',
+        accent: 'var(--gold)', iconName: 'layers',
       })}
     </section>
   `;
@@ -765,6 +797,7 @@ function renderOverview() {
     ${kpis}
     <div class="overview-row">${resonancePanel}${ladderPanel}</div>
     <div class="overview-row lower">${historyBlock}${themesPanel}</div>
+    ${renderDecadeTeaser()}
   `;
 }
 
@@ -780,7 +813,7 @@ function renderHistoryBlock(history) {
   const H = Array.isArray(history) ? history : [];
   if (H.length < 2) {
     return `<section class="card panel-card history-card">
-      <div class="card-head"><div class="head-copy"><span class="section-kicker">SENTIMENT TRACE</span><h3 class="card-title">近5日情绪轨迹</h3></div></div>
+      <div class="card-head"><div class="head-copy"><span class="section-kicker">SENTIMENT TRACE</span><h3 class="card-title">近10日情绪轨迹</h3></div></div>
       <div class="empty-state"><p>历史轨迹需要至少两个交易日的涨停池数据。</p></div>
     </section>`;
   }
@@ -848,6 +881,194 @@ function renderHistoryBlock(history) {
       <span class="legend-item muted">最高 ${last.maxLbc} 板 · 口径：东方财富涨停 / 跌停 / 炸板池</span>
     </div>
   </section>`;
+}
+
+/* ==========================================================================
+   Ten-day review
+   ========================================================================== */
+
+function renderDecadeTeaser() {
+  const td = M.tenDay;
+  if (!td || !td.topGainers?.length) return '';
+  const top = td.topGainers.slice(0, 3);
+  const leaders = (td.cohesion?.leaders || []).slice(0, 3);
+  const gainerMini = top.map((r, i) => `
+    <button type="button" class="teaser-row" data-action="open-stock" data-code="${esc(r.code)}">
+      <span class="teaser-rank">${String(i + 1).padStart(2, '0')}</span>
+      <span class="teaser-name">${esc(r.name)}<small>${esc(r.code)}</small></span>
+      <b class="teaser-val num ${pctClass(r.pct10d)}">${fmtPct(r.pct10d)}</b>
+    </button>`).join('');
+  const leaderMini = leaders.length ? leaders.map((r, i) => `
+    <button type="button" class="teaser-row" data-action="open-stock" data-code="${esc(r.code)}">
+      <span class="teaser-rank">${String(i + 1).padStart(2, '0')}</span>
+      <span class="teaser-name">${esc(r.name)}<small>${esc(r.code)}</small></span>
+      <b class="teaser-val num">${r.limitDays} 天涨停</b>
+    </button>`).join('') : '<span class="muted teaser-empty">近10日涨停池样本不足</span>';
+  return `<section class="card panel-card decade-teaser">
+    <div class="panel-head">
+      <div class="panel-title-group">
+        <span class="section-kicker">TEN-DAY REVIEW · 十日复盘</span>
+        <h3 class="card-title">近10日强势榜与涨停抱团</h3>
+        <p class="panel-desc">统计窗口 ${fmtDateKey(td.windowStart, { short: true })} → ${fmtDateKey(td.windowEnd, { short: true })} · 已剔除上市前5个交易日内的新股</p>
+      </div>
+      <a class="panel-link" href="#decade">打开十日复盘 ${icon('arrowRight', 13)}</a>
+    </div>
+    <div class="decade-teaser-grid">
+      <div class="teaser-col">
+        <div class="teaser-col-head"><span>10日涨幅前三</span><small>全市场 · 腾讯行情</small></div>
+        <div class="teaser-list">${gainerMini}</div>
+      </div>
+      <div class="teaser-col">
+        <div class="teaser-col-head"><span>10日涨停抱团前三</span><small>按涨停池出现天数</small></div>
+        <div class="teaser-list">${leaderMini}</div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderDecade() {
+  const td = M.tenDay;
+  if (!td) {
+    return `<section class="card panel-card"><div class="empty-state"><div class="empty-icon">${icon('calendar', 24)}</div><h4>十日复盘数据暂不可用</h4><p>等下一轮刷新后再查看。</p></section>`;
+  }
+  const s = M.stats;
+  const prev = M.previous;
+  const top = td.topGainers || [];
+  const coh = td.cohesion || null;
+  const sectors = coh?.sectors || [];
+  const windowDates = td.windowDates || [];
+  const top1 = top[0] || null;
+  const maxSectorHits = Math.max(1, ...sectors.map((x) => x.hits));
+
+  const fact = (label, value, note = '') => `<div class="decade-fact">
+    <span class="decade-fact-label">${esc(label)}</span>
+    <strong class="decade-fact-value">${value}</strong>
+    ${note ? `<small class="decade-fact-note">${note}</small>` : ''}
+  </div>`;
+  const facts = [
+    fact('统计窗口', `${fmtDateKey(td.windowStart, { short: true })} → ${fmtDateKey(td.windowEnd, { short: true })}`, `${windowDates.length || 10} 个交易日`),
+    fact('全市场扫描', `${Number(td.scanned || 0).toLocaleString('zh-CN')}<small>只</small>`, `剔除上市前5日新股 ${td.excludedNewCount || 0} 只`),
+    fact('10日榜首', `${esc(top1?.name || '—')}`, top1 ? `<span class="${pctClass(top1.pct10d)}">${fmtPct(top1.pct10d)}</span>` : ''),
+    fact('抱团集中度', `${coh?.concentration == null ? '—' : Number(coh.concentration).toFixed(1) + '%'}`, `前10只占涨停样本 ${coh?.top10Hits ?? '—'}/${coh?.totalHits ?? '—'} 次`),
+    fact('全市场涨跌', `${s.breadthUp ?? '—'} <span class="up">涨</span> / ${s.breadthDown ?? '—'} <span class="down">跌</span>`, `上涨占比 ${s.breadthUpRatio == null ? '—' : s.breadthUpRatio.toFixed(1) + '%'} · 平盘 ${s.breadthFlat ?? '—'}`),
+    fact('两市成交额', fmtTurnover(s.marketAmount), s.marketAmountDeltaPct == null ? '上证 + 深证成交额' : `较上日 <span class="${s.marketAmountDeltaPct >= 0 ? 'up' : 'down'}">${s.marketAmountDeltaPct >= 0 ? '+' : ''}${s.marketAmountDeltaPct.toFixed(1)}%</span>`),
+  ].join('');
+
+  const gainerRows = top.length ? top.map((r) => {
+    const listing = r.listingDaysSeen ? `<span class="badge blue sm">上市第 ${r.listingDaysSeen} 日</span>` : '';
+    const st = r.isST ? '<span class="badge amber sm">ST</span>' : '';
+    return `<button type="button" class="decade-row gainer-row" data-action="open-stock" data-code="${esc(r.code)}">
+      <span class="decade-rank">${String(r.rank).padStart(2, '0')}</span>
+      <span class="decade-main">
+        <span class="decade-name-line"><b>${esc(r.name)}</b><small>${esc(r.code)}</small>${listing}${st}</span>
+        <span class="decade-sub">现价 ${fmtPrice(r.price)} · 今日 <span class="${pctClass(r.pct)}">${fmtPct(r.pct)}</span> · 5日 ${fmtPct(r.pct5d)} · 20日 ${fmtPct(r.pct20d)}</span>
+      </span>
+      <span class="decade-spark">${sparkline(r.spark, pctClass(r.pct10d))}</span>
+      <span class="decade-metric"><b class="${pctClass(r.pct10d)}">${fmtPct(r.pct10d)}</b><small>10日涨幅</small></span>
+    </button>`;
+  }).join('') : '<div class="empty-state"><h4>10日涨幅榜暂缺</h4><p>全市场快照获取失败，稍后刷新。</p></div>';
+
+  const cohesionRows = (coh?.leaders || []).length ? coh.leaders.map((r) => {
+    const dots = windowDates.map((d) => `<i class="${(r.limitDates || []).includes(d) ? 'on' : ''}"></i>`).join('');
+    const today = r.isToday ? (r.todayLbc >= 2 ? `今日 ${r.todayLbc} 连板` : '今日首板') : '今日未涨停';
+    return `<button type="button" class="decade-row cohesion-row" data-action="open-stock" data-code="${esc(r.code)}">
+      <span class="decade-rank">${String(r.rank).padStart(2, '0')}</span>
+      <span class="decade-main">
+        <span class="decade-name-line"><b>${esc(r.name)}</b><small>${esc(r.code)}</small>${r.industry ? `<span class="badge neutral sm">${esc(r.industry)}</span>` : ''}</span>
+        <span class="decade-sub">近10日涨停 <b>${r.limitDays}</b> 次 · 最高 ${r.maxLbc} 板 · ${today} · 10日 ${fmtPct(r.pct10d)}</span>
+      </span>
+      <span class="cohesion-dots" title="橙色柱对应当天涨停">${dots}</span>
+      <span class="decade-metric"><b>${r.limitDays}<small>次</small></b><small>涨停天数</small></span>
+    </button>`;
+  }).join('') : '<div class="empty-state"><h4>暂无稳定抱团样本</h4><p>近10个交易日涨停池未形成重复聚焦。</p></div>';
+
+  const sectorRows = sectors.length ? sectors.map((x) => `
+    <div class="sector-row">
+      <span class="sector-name">${esc(x.name)}</span>
+      <span class="sector-bar"><i style="width:${Math.max(3, x.hits / maxSectorHits * 100)}%"></i></span>
+      <span class="sector-count">${x.hits} 次</span>
+      <span class="sector-stocks">${x.stocks} 只</span>
+    </div>`).join('') : '<div class="empty-state"><p>暂无涨停行业聚集数据。</p></div>';
+
+  const tone = [
+    summaryCell('昨日涨停溢价', prev?.avgPct == null ? '—' : fmtPct(prev.avgPct), prev?.avgPct == null ? '' : pctClass(prev.avgPct)),
+    summaryCell('红盘率', prev?.redRate == null ? '—' : prev.redRate.toFixed(1) + '%'),
+    summaryCell('首板晋级率', prev?.firstBoardPromotionRate == null ? '—' : prev.firstBoardPromotionRate.toFixed(1) + '%'),
+    summaryCell('连板晋级率', prev?.lianPromotionRate == null ? '—' : prev.lianPromotionRate.toFixed(1) + '%'),
+    summaryCell('封板率', s.sealRate == null ? '—' : s.sealRate.toFixed(1) + '%'),
+    summaryCell('大跌≤−7%', s.bigDownCount == null ? '—' : `${s.bigDownCount}<small>只</small>`, 'down'),
+  ].join('');
+
+  return `
+    <section class="card panel-card decade-head">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="section-kicker">TEN-DAY REVIEW · 十日复盘</span>
+          <h3 class="card-title">谁在领涨，谁在抱团</h3>
+          <p class="panel-desc">全市场10日涨幅、涨停次数与市场承接，放在同一个10交易日窗口里看</p>
+        </div>
+        <span class="asof">截至 ${fmtDateKey(td.asOf)} 收盘</span>
+      </div>
+      <div class="decade-facts">${facts}</div>
+    </section>
+    <div class="overview-row lower decade-main-row">
+      <section class="card panel-card decade-section">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <span class="section-kicker">TEN-DAY GAINERS · 十日涨幅</span>
+            <h3 class="card-title">近10日涨幅 TOP 10</h3>
+            <p class="panel-desc">按腾讯全市场快照的近10日涨跌幅排序，剔除上市前5个交易日内的新股与停牌股</p>
+          </div>
+        </div>
+        <div class="gainer-list">${gainerRows}</div>
+        <div class="table-foot"><span>已剔除新股 <b>${td.excludedNewCount || 0}</b> 只</span><span>来源：腾讯全市场快照 zdf_d10</span></div>
+      </section>
+      <section class="card panel-card decade-section">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <span class="section-kicker">COHESION · 10日抱团</span>
+            <h3 class="card-title">反复涨停的抱团标的</h3>
+            <p class="panel-desc">按近10个交易日登上东方财富涨停池的天数排序；同一标的反复涨停，代表短线资金持续聚焦</p>
+          </div>
+        </div>
+        <div class="cohesion-list">${cohesionRows}</div>
+        <div class="table-foot"><span>涨停样本 <b>${coh?.totalHits ?? 0}</b> 次</span><span>前10只占比 <b>${coh?.concentration == null ? '—' : coh.concentration.toFixed(1) + '%'}</b></span></div>
+      </section>
+    </div>
+    <section class="card panel-card decade-tone">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="section-kicker">FOLLOW-THROUGH · 短线承接体检</span>
+          <h3 class="card-title">昨日的强势，今天接住了吗</h3>
+          <p class="panel-desc">首板晋级率与连板晋级率分别取昨日对应梯队的家数作分母；整体晋级率仍按昨日全部涨停计算</p>
+        </div>
+      </div>
+      <div class="limit-summary">${tone}</div>
+    </section>
+    <div class="overview-row lower">
+      <section class="card panel-card decade-section">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <span class="section-kicker">CLUSTER MAP · 抱团方向</span>
+            <h3 class="card-title">10日涨停行业集中度</h3>
+            <p class="panel-desc">按涨停池行业字段累计近10个交易日的涨停出现次数，观察资金反复聚焦的方向</p>
+          </div>
+        </div>
+        <div class="sector-list">${sectorRows}</div>
+      </section>
+      <section class="card panel-card decade-section">
+        <span class="section-kicker">READ IT · 怎么看</span>
+        <h3 class="card-title">把三个数字放在一起</h3>
+        <ul class="decade-notes">
+          <li><b>10日涨幅榜</b>：看全市场最强趋势在哪里，不把上市前5个交易日的新股算进来。</li>
+          <li><b>10日涨停抱团</b>：看谁被短线资金反复选择——涨停次数越多，辨识度和筹码接力越值得跟踪；不是机构持仓数据。</li>
+          <li><b>承接体检</b>：涨幅榜代表过去，溢价率 / 晋级率 / 大跌家数代表今天接得稳不稳。只有强趋势和强承接同时出现，才更接近可交易的短线环境。</li>
+        </ul>
+        <div class="table-foot"><span>口径与数据源见「数据与方法」</span></div>
+      </section>
+    </div>
+    ${renderHistoryBlock(M.history)}
+  `;
 }
 
 /* ==========================================================================
@@ -1628,6 +1849,7 @@ const FACTOR_RULES = {
   height: '当日最高连续涨停板数 ÷ 7 × 100，截断在 100，代表情绪的空间高度。',
   resonance: '出现在 ≥3 张热榜的人气标的占比，衡量热度是否在多个平台之间形成合意。',
   breadth: '涨停家数 ÷（涨停家数 + 跌停家数）× 100，衡量涨跌停两端的强弱对比。',
+  advance: '全市场上涨家数 ÷ 全市场总家数 × 100，衡量个股层面的赚钱效应，比只看涨跌停家数更宽。',
 };
 
 function sourceStateLabel(status) {
@@ -1659,7 +1881,7 @@ function renderMethod() {
         <h2>先看情绪，再看结构</h2>
         <p>「Zhang Baofeng」把两件本来分散的事情放到同一屏：一边是涨停池里的<strong>封板质量、连板高度、炸板与跌停</strong>，另一边是同花顺、东方财富、雪球的<strong>多平台人气</strong>。再把它们按证券代码交叉，得到双引擎共振、榜单分歧与主线题材。</p>
         <h3>情绪温度（0–100）</h3>
-        <p>六个因子各有 0–100 的因子分，按权重加权平均后取整。缺失的因子会自动剔除并按剩余权重归一化，不拿 0 分代替。</p>
+        <p>各因子各有 0–100 的因子分，按权重加权平均后取整。缺失的因子会自动剔除并按剩余权重归一化，不拿 0 分代替。</p>
         <table class="factor-table">
           <thead><tr><th>因子</th><th>当前读数</th><th>因子分</th><th>权重</th><th>口径</th></tr></thead>
           <tbody>${factorRows || '<tr><td colspan="5">数据不足，暂无法计算温度。</td></tr>'}</tbody>
@@ -1678,6 +1900,14 @@ function renderMethod() {
         <p><b>封板率</b> = 涨停家数 ÷（涨停家数 + 炸板家数）；<b>封流比</b> = 封单金额 ÷ 流通市值；<b>连板</b> 取东方财富涨停池的连续涨停天数；<b>一字板</b> = 09:25 或更早封板且炸板 0 次。</p>
         <h3>昨日涨停表现</h3>
         <p>取上一交易日涨停池作为样本，用最新行情计算平均涨跌幅、红盘率；<b>晋级率</b> = 昨日涨停且今日仍涨停的只数 ÷ 昨日涨停只数。周末、节假日会自动按最近交易日计算。</p>
+        <p><b>首板晋级率</b>与<b>连板晋级率</b>分别以昨日首板、昨日连板的家数作分母；<b>红盘率</b>为昨日涨停样本今日上涨家数占有效样本的比例。海外节点优先用腾讯批量行情计算，取不到时仍保留行情缺失提示，不把缺失当 0。</p>
+        <h3>市场广度、成交额与情绪温度</h3>
+        <p><b>涨跌家数</b>来自东方财富涨跌分布：按涨跌幅区间汇总为上涨 / 下跌 / 平盘家数，<b>上涨占比</b> = 上涨家数 ÷ 全市场样本家数；<b>大涨</b>、<b>大跌</b>分别指涨幅 ≥7%、跌幅 ≤−7% 的家数。该分布同时用于情绪温度中的「个股涨跌」因子，分数就是上涨占比。</p>
+        <p><b>两市成交额</b> = 上证指数成交额 + 深证成指成交额，属于沪深两市口径；较上日变化用两者最近两个交易日的成交额合计计算。成交额和涨跌分布只描述市场宽度，不作为买卖信号。</p>
+        <h3>近10日涨幅榜与10日涨停抱团</h3>
+        <p><b>近10日涨幅榜</b>取腾讯全市场快照的 <code>zdf_d10</code> 字段（近10个交易日涨跌幅），按数值降序取前 10。剔除两类标的：处于上市前 5 个交易日内的新股（用腾讯前复权日K返回的交易日数少于 6 根判断），以及当前停牌股票。榜单只使用公开行情，不代表推荐。</p>
+        <p><b>10日涨停抱团</b>以近10个交易日每日涨停池为样本：同一只股票登上涨停池的天数越多，说明短线资金反复聚焦的持续性越强。展示的「涨停天数」「最高连板」「今日几板」均来自涨停池；「10日涨停样本」是窗口内全部涨停出现次数（同一天同一只只算一次）；<b>抱团集中度</b> = 前10只标的涨停天数之和 ÷ 全部涨停样本次数。它是短线资金关注度的代理指标，不是机构持仓或龙虎榜数据。</p>
+        <p><b>10日涨停行业集中度</b>对涨停池的申万行业字段按出现次数汇总；一只股票一天在涨停池计一次，「只」是去重后的股票数。行业归类以东方财富涨停池接口返回的字段为准。</p>
         <h3>主线题材匹配</h3>
         <p>先取同花顺概念热榜，再把每只涨停股的概念标签与热榜题材名做归一化模糊匹配（包含关系或公共前缀），统计「涨停池命中」；同时统计人气榜中含该概念的标的数。热榜没覆盖但涨停池中出现 ≥2 次的概念会补充进表。个股概念来自东方财富 slist 接口，已过滤「昨日涨停」「融资融券」「中报预减」等非题材标签。</p>
       </section>
@@ -1689,7 +1919,7 @@ function renderMethod() {
           <li><b>刷新</b>：交易时段服务端缓存约 15 秒，页面约 30 秒自动刷新；非交易时段缓存和自动刷新为 5 分钟。右上角「刷新」会立即重新抓取。</li>
           <li><b>降级</b>：单个来源失败时优先沿用上次成功快照，并在「数据与方法」与侧栏显示状态；不会静默伪造数据。</li>
           <li><b>热榜差异</b>：四个平台的榜单长度、术语和更新时点不同；雪球热股只取前 8 只，东财人气榜没有热度值，因此综合分看的是相对位置而非绝对热度。</li>
-          <li><b>历史日期</b>：交易日回看依赖东方财富历史涨停池接口；历史概念标签会按日期缓存，首次打开某天可能略慢。</li>
+          <li><b>历史日期</b>：交易日回看依赖东方财富历史涨停池接口；历史概念标签会按日期缓存，首次打开某天可能略慢。近10日情绪轨迹会一次获取近10个交易日的涨停池。</li>
           <li><b>非投资建议</b>：所有内容仅用于数据研究与复盘，不构成买卖推荐。涨停、人气与溢价都描述已经发生或正在发生的情绪，不保证未来收益。</li>
         </ul>
       </section>
@@ -1708,6 +1938,7 @@ function renderMethod() {
         </div>
         <div class="method-links">
           <a href="https://quote.eastmoney.com/" target="_blank" rel="noopener noreferrer">东方财富行情</a>
+          <a href="https://gu.qq.com/" target="_blank" rel="noopener noreferrer">腾讯行情</a>
           <a href="https://guba.eastmoney.com/rank/" target="_blank" rel="noopener noreferrer">东财人气榜</a>
           <a href="https://eq.10jqka.com.cn/frontend/thsTopRank/index.html" target="_blank" rel="noopener noreferrer">同花顺热榜</a>
           <a href="https://xueqiu.com/hq#hot" target="_blank" rel="noopener noreferrer">雪球热股</a>
@@ -1733,6 +1964,7 @@ function renderView() {
   else if (state.view === 'hot') html = renderHot();
   else if (state.view === 'radar') html = renderRadar();
   else if (state.view === 'themes') html = renderThemes();
+  else if (state.view === 'decade') html = renderDecade();
   else if (state.view === 'watchlist') html = renderWatchlist();
   else if (state.view === 'method') html = renderMethod();
   else html = renderOverview();
@@ -1749,6 +1981,8 @@ function drawerBadges(s) {
   if (s.isBroken && !s.limitUp) html += `<span class="badge amber">炸板${s.zbc ? ' ' + s.zbc + '次' : ''}</span>`;
   if (s.isLimitDown) html += '<span class="badge green">跌停</span>';
   if (s.isHot && s.rank) html += `<span class="badge gold">综合热度 #${s.rank}</span>`;
+  if (s.tenDayRank) html += `<span class="badge red">10日榜 #${s.tenDayRank}</span>`;
+  if (s.cohesionRank) html += `<span class="badge gold">10日抱团 #${s.cohesionRank}</span>`;
   return html;
 }
 
@@ -1783,6 +2017,20 @@ function drawerMetricsHtml(s) {
     tiles.push(metricTile('所属行业', esc(s.industry || '—')));
   }
   return tiles.length ? `<div class="drawer-metrics">${tiles.join('')}</div>` : '';
+}
+
+function drawerDecadeHtml(s) {
+  if (s.pct10d == null && !s.cohesionRank && !s.limitDays10) return '';
+  const tiles = [];
+  if (s.pct10d != null) tiles.push(metricTile('10日涨幅', fmtPct(s.pct10d), s.tenDayRank ? `全市场第 ${s.tenDayRank} 名` : ''));
+  if (s.pct5d != null) tiles.push(metricTile('5日涨幅', fmtPct(s.pct5d)));
+  if (s.pct20d != null) tiles.push(metricTile('20日涨幅', fmtPct(s.pct20d)));
+  if (s.cohesionRank) tiles.push(metricTile('10日涨停', `${s.limitDays10 || 0} 天`, `10日抱团第 ${s.cohesionRank} 名 · 最高 ${s.maxLbc10 || 0} 板`));
+  if (s.listingDaysSeen) tiles.push(metricTile('上市交易日', `第 ${s.listingDaysSeen} 日`, '按腾讯日K返回根数'));
+  return `<section class="drawer-section">
+    <div class="drawer-section-head"><span class="drawer-section-title">十日坐标</span><span class="drawer-section-note">近10个交易日</span></div>
+    <div class="drawer-metrics">${tiles.join('')}</div>
+  </section>`;
 }
 
 function drawerHotHtml(s) {
@@ -1883,6 +2131,7 @@ function renderDrawer() {
       </div>
       <div class="drawer-scroll">
         ${drawerMetricsHtml(s) ? `<section class="drawer-section"><div class="drawer-section-head"><span class="drawer-section-title">${s.limitUp ? '涨停明细' : (s.isBroken ? '炸板明细' : '行情明细')}</span><span class="drawer-section-note">${esc(statusBits.join(' · '))}</span></div>${drawerMetricsHtml(s)}</section>` : ''}
+        ${drawerDecadeHtml(s)}
         ${drawerHotHtml(s)}
         ${drawerConceptsHtml(s)}
         <section class="drawer-section">

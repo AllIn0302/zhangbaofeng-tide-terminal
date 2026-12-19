@@ -23,14 +23,18 @@ const CONCEPT_CACHE_FILE = path.join(DATA_DIR, 'concept-cache.json');
 const PORT = Number(process.env.PORT || 4780);
 // 默认监听所有网卡，手机连接同一 Wi-Fi 后可直接访问；只想本机访问可设 HOST=127.0.0.1。
 const HOST = process.env.HOST || '0.0.0.0';
+const IS_CLOUD = Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL);
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const EASTMONEY_UT = '7eea3edcaed734bea9cbfc24409ed989';
 const TTL_LIVE_MS = 15000;
 const TTL_IDLE_MS = 300000;
-const POOL_CACHE_MS = 60000;
+// 历史日期的池子不会变化；保持几分钟缓存，避免 10 日统计每分钟都重复抓上游。
+const POOL_CACHE_MS = 5 * 60 * 1000;
 const CONCEPT_TTL_MS = 10 * 60 * 1000;
 const CONCEPT_CONCURRENCY = 6;
+const TEN_DAY_CACHE_MS = 5 * 60 * 1000;
+const TENCENT_RANK_URL = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList';
 
 const INDEX_DEFS = [
   { secid: '1.000001', code: '000001', symbol: 'SH000001', name: '上证指数', short: '上证' },
@@ -382,9 +386,59 @@ function normalizeQuoteDiff(diff) {
   return out;
 }
 
+// 腾讯批量快照兜底：Render 等海外节点连不上 push2 行情时，用同一套简单字段算溢价/晋级。
+async function fetchTencentSimpleQuotes(symbols) {
+  const unique = [...new Set(symbols.map((s) => String(s || '').toUpperCase()).filter((s) => /^(SH|SZ|BJ)\d{6}$/.test(s)))];
+  const out = new Map();
+  if (!unique.length) return out;
+  const chunks = [];
+  for (let i = 0; i < unique.length; i += 60) chunks.push(unique.slice(i, i + 60));
+  const results = await mapLimit(chunks, 2, async (chunk) => {
+    const q = chunk.map((s) => `s_${s.toLowerCase()}`).join(',');
+    const res = await fetch(`https://qt.gtimg.cn/q=${q}`, {
+      headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) throw new Error(`腾讯行情 HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    let text;
+    try { text = new TextDecoder('gbk').decode(buf); } catch { text = buf.toString('utf8'); }
+    const rows = new Map();
+    for (const m of text.matchAll(/v_s_([a-z]{2}\d{6})="([^"]*)"/gi)) {
+      const p = m[2].split('~');
+      const price = Number(p[3]);
+      if (!Number.isFinite(price) || price <= 0) continue;
+      rows.set(m[1].slice(-6), {
+        code: m[1].slice(-6),
+        symbol: m[1].toUpperCase(),
+        name: cleanName(p[1]),
+        price,
+        pct: Number.isFinite(Number(p[5])) ? round2(Number(p[5])) : null,
+        change: Number.isFinite(Number(p[4])) ? round2(Number(p[4])) : null,
+        amount: Number.isFinite(Number(p[7])) ? num(p[7]) * 10000 : null,
+      });
+    }
+    return rows;
+  });
+  for (const r of results) {
+    if (!r.ok) continue;
+    for (const [code, q] of r.value) out.set(code, q);
+  }
+  return out;
+}
+
 async function fetchQuotes(symbols) {
   const unique = [...new Set(symbols.map((s) => String(s || '').toUpperCase()).filter((s) => /^(SH|SZ|BJ)\d{6}$/.test(s)))];
   if (!unique.length) return new Map();
+  let cloudFallbackError = '';
+  if (IS_CLOUD) {
+    try {
+      const tq = await fetchTencentSimpleQuotes(unique);
+      if (tq.size) return tq;
+    } catch (err) {
+      cloudFallbackError = `腾讯行情 ${err?.message || err}`;
+    }
+  }
   const map = new Map();
   const chunks = [];
   for (let i = 0; i < unique.length; i += 75) chunks.push(unique.slice(i, i + 75));
@@ -398,7 +452,17 @@ async function fetchQuotes(symbols) {
   for (const r of results) {
     if (r.ok) r.value.forEach((x) => map.set(x.code, x));
   }
-  if (!map.size) throw new Error(results.map((r) => r.error?.message || '').filter(Boolean).join('；') || '行情接口无有效数据');
+  if (map.size < unique.length) {
+    const missing = unique.filter((s) => !map.has(s.slice(-6)));
+    try {
+      const tq = await fetchTencentSimpleQuotes(missing);
+      for (const [code, q] of tq) if (!map.has(code)) map.set(code, q);
+    } catch {}
+  }
+  if (!map.size) {
+    const errors = [...results.map((r) => r.error?.message || '').filter(Boolean), cloudFallbackError].filter(Boolean);
+    throw new Error(errors.join('；') || '行情接口无有效数据');
+  }
   return map;
 }
 
@@ -808,8 +872,8 @@ function parseTencentKline(rows) {
   return bars;
 }
 
-async function fetchSinaIndexKline(symbol) {
-  const url = `https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData?symbol=${encodeURIComponent(symbol)}&scale=240&ma=no&datalen=90`;
+async function fetchSinaIndexKline(symbol, datalen = 90) {
+  const url = `https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData?symbol=${encodeURIComponent(symbol)}&scale=240&ma=no&datalen=${datalen}`;
   const text = await fetch(url, {
     headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
     signal: AbortSignal.timeout(9000),
@@ -1064,19 +1128,27 @@ async function resolveCalendar(latestFromIndex, prevSnapshot) {
   return { calendarDates: [], latestTradeDate: prevSnapshot?.meta?.latestTradeDate || todayKey() };
 }
 
-async function buildHistory(calendarDates, latestTradeDate, latestPools) {
-  const dates = calendarDates.filter((d) => d <= latestTradeDate).slice(-5);
-  if (!dates.length) return [];
+async function buildHistoryWindow(calendarDates, latestTradeDate, latestPools, count = 10) {
+  const dates = calendarDates.filter((d) => d <= latestTradeDate).slice(-count);
+  if (!dates.length) return { history: [], pools: [], dates: [], missingDates: [] };
   const results = await mapLimit(dates, 2, async (d) => {
-    if (d === latestTradeDate) return summarizePools({ ...latestPools, date: d });
-    const p = await fetchPools(d);
-    return summarizePools(p);
+    if (d === latestTradeDate) {
+      return { date: d, zt: latestPools.zt || [], zb: latestPools.zb || [], dt: latestPools.dt || [] };
+    }
+    return fetchPools(d);
   });
-  const out = [];
+  const history = [];
+  const pools = [];
+  const missingDates = [];
   results.forEach((r, i) => {
-    if (r.ok && r.value) out.push(r.value);
+    if (r.ok && r.value) {
+      history.push(summarizePools(r.value));
+      pools.push({ ...r.value, date: dates[i] });
+    } else {
+      missingDates.push(dates[i]);
+    }
   });
-  return out;
+  return { history, pools, dates, missingDates };
 }
 
 async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZt) {
@@ -1099,7 +1171,11 @@ async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZ
     const downCount = validPcts.filter((v) => v < 0).length;
     const flatCount = validPcts.length - upCount - downCount;
     const currentCodes = new Set((currentZt || []).map((x) => x.code));
+    const prevFirst = prevZt.filter((x) => (x.lbc || 1) === 1);
+    const prevLian = prevZt.filter((x) => (x.lbc || 1) >= 2);
     const promoted = prevZt.filter((x) => currentCodes.has(x.code)).length;
+    const firstBoardPromoted = prevFirst.filter((x) => currentCodes.has(x.code)).length;
+    const lianPromoted = prevLian.filter((x) => currentCodes.has(x.code)).length;
     return {
       date: prevDate,
       prevCount: prevZt.length,
@@ -1111,12 +1187,243 @@ async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZ
       redRate: validPcts.length ? round2(upCount / validPcts.length * 100) : null,
       promoted,
       promotionRate: prevZt.length ? round2(promoted / prevZt.length * 100) : null,
+      firstBoardBase: prevFirst.length,
+      firstBoardPromoted,
+      firstBoardPromotionRate: prevFirst.length ? round2(firstBoardPromoted / prevFirst.length * 100) : null,
+      lianBase: prevLian.length,
+      lianPromoted,
+      lianPromotionRate: prevLian.length ? round2(lianPromoted / prevLian.length * 100) : null,
       quoteError: quoteError || '',
       sample: prevZt.slice(0, 10).map((x) => x.name),
     };
   } catch (err) {
     return { date: prevDate, error: err?.message || String(err), prevCount: 0, avgPct: null, promotionRate: null };
   }
+}
+
+/* ----------------------------- 市场广度与十日复盘 ----------------------------- */
+
+async function fetchMarketBreadth() {
+  const url = `https://push2ex.eastmoney.com/getTopicZDFenBu?ut=${EASTMONEY_UT}&dpt=wz.ztzt`;
+  const j = await fetchJson(url, { headers: { Referer: 'https://quote.eastmoney.com/' }, timeout: 10000 });
+  const raw = j?.data?.fenbu;
+  if (!Array.isArray(raw) || !raw.length) throw new Error('涨跌分布返回结构异常');
+  const byBucket = new Map();
+  for (const row of raw) {
+    for (const [k, v] of Object.entries(row || {})) {
+      const bucket = Number(k);
+      const count = num(v);
+      if (!Number.isInteger(bucket)) continue;
+      byBucket.set(bucket, (byBucket.get(bucket) || 0) + count);
+    }
+  }
+  let up = 0, down = 0, flat = 0, bigUp = 0, bigDown = 0, total = 0;
+  for (const [bucket, count] of byBucket) {
+    total += count;
+    if (bucket > 0) up += count;
+    else if (bucket < 0) down += count;
+    else flat += count;
+    if (bucket >= 7) bigUp += count;
+    if (bucket <= -7) bigDown += count;
+  }
+  if (!total) throw new Error('涨跌分布为空');
+  return {
+    date: String(j?.data?.qdate || ''),
+    up, down, flat, total,
+    upRatio: round2(up / total * 100),
+    bigUp, bigDown,
+    distribution: [...byBucket.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([bucket, count]) => ({ bucket, count })),
+  };
+}
+
+let tencentMarketCache = { at: 0, rows: [] };
+
+async function fetchTencentMarketRows() {
+  if (tencentMarketCache.rows.length && Date.now() - tencentMarketCache.at < TEN_DAY_CACHE_MS) return tencentMarketCache.rows;
+  const getPage = async (offset) => {
+    const qs = new URLSearchParams({
+      _appver: '11.17.0', board_code: 'aStock', sort_type: 'price',
+      direct: 'down', offset: String(offset), count: '200',
+    });
+    const j = await fetchJson(`${TENCENT_RANK_URL}?${qs}`, {
+      headers: { Referer: 'https://stockapp.finance.qq.com/' }, timeout: 20000,
+    });
+    if (Number(j?.code) !== 0 || !j?.data || !Array.isArray(j.data.rank_list)) {
+      throw new Error(`腾讯全市场榜单返回异常：${j?.msg || '无数据'}`);
+    }
+    return j.data;
+  };
+  const first = await getPage(0);
+  const total = Number(first.total) || 0;
+  if (!total) throw new Error('腾讯全市场榜单为空');
+  const rows = new Map((first.rank_list || []).map((x) => [String(x.code), x]));
+  const offsets = [];
+  for (let offset = 200; offset < total; offset += 200) offsets.push(offset);
+  const pages = await mapLimit(offsets, 4, async (offset) => getPage(offset));
+  for (const p of pages) {
+    if (!p.ok) throw p.error || new Error('腾讯全市场榜单分页失败');
+    for (const x of p.value?.rank_list || []) rows.set(String(x.code), x);
+  }
+  if (rows.size < total) throw new Error(`腾讯全市场榜单未取齐（${rows.size}/${total}）`);
+  tencentMarketCache = { at: Date.now(), rows: [...rows.values()] };
+  return tencentMarketCache.rows;
+}
+
+async function fetchTencentStockBars(code, count = 30) {
+  const symbol = String(code || '').toLowerCase();
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${encodeURIComponent(symbol + ',day,,,' + count + ',qfq')}`;
+  const j = await fetchJson(url, { headers: { Referer: 'https://gu.qq.com/' }, timeout: 10000 });
+  const d = j?.data?.[symbol];
+  const rows = Array.isArray(d?.qfqday) && d.qfqday.length ? d.qfqday : d?.day;
+  if (!Array.isArray(rows)) throw new Error('个股日K返回结构异常');
+  return rows;
+}
+
+let listingAgeCache = { date: '', map: new Map() };
+
+async function fetchListingAge(symbol, latestTradeDate) {
+  if (listingAgeCache.date !== latestTradeDate) listingAgeCache = { date: latestTradeDate, map: new Map() };
+  const key = String(symbol || '').toLowerCase();
+  if (listingAgeCache.map.has(key)) return listingAgeCache.map.get(key);
+  let bars = null;
+  let lastErr = null;
+  try {
+    const sb = await fetchSinaIndexKline(key, 30);
+    if (sb.length) bars = sb;
+  } catch (err) {
+    lastErr = err;
+  }
+  if (!bars) {
+    try {
+      const tr = await fetchTencentStockBars(symbol, 30);
+      if (tr.length) bars = tr.map((x) => ({ date: x[0], close: Number(x[2]) }));
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!bars?.length) throw lastErr || new Error('日K为空，无法判断上市天数');
+  const value = {
+    tradingDays: bars.length,
+    spark: bars.slice(-10).map((b) => Number(b.close)).filter((v) => Number.isFinite(v)),
+  };
+  listingAgeCache.map.set(key, value);
+  return value;
+}
+
+async function buildTenDayGainers(rows, windowDates, latestTradeDate) {
+  const finite = (v) => (v !== '' && v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+  const candidates = rows
+    .filter((r) => /^(sh|sz|bj)\d{6}$/.test(String(r.code || '')) && r.state !== 'S' && finite(r.zdf_d10) != null && finite(r.zxj) > 0)
+    .map((r) => ({
+      code: String(r.code).slice(-6),
+      symbol: String(r.code).toUpperCase(),
+      name: cleanName(r.name),
+      price: finite(r.zxj),
+      pct: finite(r.zdf),
+      pct5d: finite(r.zdf_d5),
+      pct10d: finite(r.zdf_d10),
+      pct20d: finite(r.zdf_d20),
+      turnoverPct: finite(r.hsl),
+      isST: /ST|退/.test(String(r.name || '').toUpperCase()),
+    }))
+    .sort((a, b) => b.pct10d - a.pct10d);
+
+  const top = [];
+  const excludedNew = [];
+  const excludedUnknown = [];
+  let cursor = 0;
+  while (top.length < 10 && cursor < candidates.length && cursor < 60) {
+    const batch = candidates.slice(cursor, cursor + 15);
+    cursor += batch.length;
+    const checked = await mapLimit(batch, 3, async (c) => {
+      try { return { c, ...(await fetchListingAge(c.symbol, latestTradeDate)) }; }
+      catch (err) { return { c, error: err?.message || String(err) }; }
+    });
+    for (const r of checked) {
+      if (!r.ok) {
+        excludedUnknown.push({ error: r.error?.message || '日K获取失败' });
+        continue;
+      }
+      const { c, tradingDays, spark, error } = r.value;
+      if (error) {
+        excludedUnknown.push({ code: c.code, error });
+        continue;
+      }
+      if (tradingDays < 6) {
+        excludedNew.push({ code: c.code, name: c.name, pct10d: c.pct10d, tradingDays });
+        continue;
+      }
+      top.push({
+        ...c,
+        rank: top.length + 1,
+        listingDaysSeen: tradingDays < 30 ? tradingDays : null,
+        spark,
+      });
+      if (top.length >= 10) break;
+    }
+  }
+  return {
+    asOf: latestTradeDate,
+    windowStart: windowDates[0] || latestTradeDate,
+    windowEnd: latestTradeDate,
+    windowDates,
+    topGainers: top,
+    excludedNewCount: excludedNew.length,
+    excludedNew: excludedNew.slice(0, 6),
+    excludedUnknownCount: excludedUnknown.length,
+    excludedUnknown: excludedUnknown.slice(0, 3),
+    scanned: rows.length,
+    computedAt: new Date().toISOString(),
+  };
+}
+
+function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
+  const byCode = new Map();
+  const bySector = new Map();
+  for (const p of pools) {
+    for (const r of p.zt || []) {
+      if (!r.code) continue;
+      let item = byCode.get(r.code);
+      if (!item) {
+        item = { code: r.code, symbol: r.symbol || '', name: r.name || r.code, industry: r.industry || '',
+          limitDays: 0, limitDates: [], maxLbc: 0, todayLbc: null, isToday: false };
+        byCode.set(r.code, item);
+      }
+      item.limitDays++;
+      item.limitDates.push(p.date);
+      item.maxLbc = Math.max(item.maxLbc, r.lbc || 1);
+      if (p.date === latestDate) {
+        item.isToday = true;
+        item.todayLbc = r.lbc || 1;
+        if (r.industry) item.industry = r.industry;
+        if (r.name) item.name = r.name;
+      }
+      if (r.industry) {
+        let sector = bySector.get(r.industry);
+        if (!sector) { sector = { name: r.industry, hits: 0, stocks: new Set() }; bySector.set(r.industry, sector); }
+        sector.hits++;
+        sector.stocks.add(r.code);
+      }
+    }
+  }
+  const all = [...byCode.values()].map((x) => ({ ...x, pct10d: pct10ByCode?.get(x.code) ?? null }));
+  all.sort((a, b) => b.limitDays - a.limitDays || b.maxLbc - a.maxLbc || (b.pct10d ?? -Infinity) - (a.pct10d ?? -Infinity));
+  const leaders = all.slice(0, 10).map((x, i) => ({ ...x, rank: i + 1 }));
+  const totalHits = all.reduce((s, x) => s + x.limitDays, 0);
+  const top10Hits = leaders.reduce((s, x) => s + x.limitDays, 0);
+  const sectors = [...bySector.values()]
+    .map((s) => ({ name: s.name, hits: s.hits, stocks: [...s.stocks].length }))
+    .sort((a, b) => b.hits - a.hits || b.stocks - a.stocks)
+    .slice(0, 8);
+  return {
+    leaders,
+    sectors,
+    totalHits,
+    top10Hits,
+    concentration: totalHits ? round2(top10Hits / totalHits * 100) : null,
+  };
 }
 
 /* ----------------------------- 汇总快照 ----------------------------- */
@@ -1229,11 +1536,14 @@ async function buildSnapshot(prev = null) {
     errors.push(`概念热榜：${err?.message || err}`);
   }
 
-  // 历史（最近五个交易日）
+  // 历史（最近十个交易日；同时供 10 日抱团统计使用）
   let history = [];
+  let recentPools = [];
   try {
-    history = await buildHistory(calendarDates, latestTradeDate, { ...pools, zt, date: latestTradeDate });
-    if (history.length) sourceStatus.history = { status: 'ok', detail: `${history.length} 个交易日` };
+    const win = await buildHistoryWindow(calendarDates, latestTradeDate, { ...pools, zt }, 10);
+    history = win.history;
+    recentPools = win.pools;
+    if (history.length) sourceStatus.history = { status: win.missingDates.length ? 'partial' : 'ok', detail: `${history.length} 个交易日` };
   } catch (err) {
     history = prev?.history || [];
     sourceStatus.history = { status: history.length ? 'stale' : 'error', detail: err?.message || String(err) };
@@ -1243,14 +1553,72 @@ async function buildSnapshot(prev = null) {
   let previousPerformance = null;
   try {
     previousPerformance = await buildPreviousPerformance(calendarDates, latestTradeDate, zt);
+    const prevOk = previousPerformance && previousPerformance.prevCount && previousPerformance.validQuoteCount > 0;
     sourceStatus.previous = {
-      status: previousPerformance && previousPerformance.prevCount ? 'ok' : 'error',
-      detail: previousPerformance?.error || previousPerformance?.quoteError || `${previousPerformance?.prevCount || 0} 只样本`,
+      status: prevOk ? (previousPerformance.validQuoteCount === previousPerformance.prevCount && !previousPerformance.quoteError ? 'ok' : 'partial') : 'error',
+      detail: previousPerformance?.error || previousPerformance?.quoteError || `${previousPerformance?.validQuoteCount || 0}/${previousPerformance?.prevCount || 0} 只已取到行情`,
     };
   } catch (err) {
     sourceStatus.previous = { status: 'error', detail: err?.message || String(err) };
     previousPerformance = prev?.previousPerformance || null;
     errors.push(`昨日涨停表现：${err?.message || err}`);
+  }
+
+  // 全市场涨跌家数（东财涨跌分布，push2ex 域名在海外节点可用）
+  let breadth = null;
+  try {
+    breadth = await fetchMarketBreadth();
+    sourceStatus.breadth = {
+      status: 'ok',
+      detail: `上涨 ${breadth.up} · 下跌 ${breadth.down} · 平盘 ${breadth.flat}`,
+    };
+  } catch (err) {
+    breadth = prev?.breadth || null;
+    sourceStatus.breadth = { status: breadth ? 'stale' : 'error', detail: err?.message || String(err) };
+    errors.push(`市场涨跌家数：${err?.message || err}`);
+  }
+
+  // 近十日涨幅榜（腾讯全市场 zdf_d10）与涨停抱团
+  const windowDates = calendarDates.slice(-10);
+  const prevTenDay = prev?.tenDay && prev.tenDay.asOf === latestTradeDate ? prev.tenDay : null;
+  let tenDay = prevTenDay
+    ? { ...prevTenDay, windowDates: prevTenDay.windowDates?.length ? prevTenDay.windowDates : windowDates }
+    : { asOf: latestTradeDate, windowStart: windowDates[0] || latestTradeDate, windowEnd: latestTradeDate,
+        windowDates, topGainers: [], excludedNewCount: 0, excludedNew: [], scanned: 0 };
+  let tencentRows = null;
+  try {
+    tencentRows = await fetchTencentMarketRows();
+    const fresh = await buildTenDayGainers(tencentRows, windowDates, latestTradeDate);
+    tenDay = { ...tenDay, ...fresh };
+    const unknownCount = fresh.excludedUnknownCount || 0;
+    sourceStatus.tenDay = {
+      status: fresh.topGainers.length === 10 && !unknownCount ? 'ok' : fresh.topGainers.length ? 'partial' : 'error',
+      detail: `扫描 ${fresh.scanned} 只 · 剔除上市前5日新股 ${fresh.excludedNewCount} 只${unknownCount ? ` · ${unknownCount} 只新股资格核验失败` : ''}`,
+    };
+    if (unknownCount) errors.push(`10日涨幅榜：${unknownCount} 只候选的新股资格核验失败${fresh.excludedUnknown?.[0]?.error ? `（${fresh.excludedUnknown[0].error}）` : ''}`);
+  } catch (err) {
+    sourceStatus.tenDay = {
+      status: tenDay.topGainers?.length ? 'stale' : 'error',
+      detail: err?.message || String(err),
+    };
+    errors.push(`10日涨幅榜：${err?.message || err}`);
+  }
+  try {
+    if (!recentPools.length) throw new Error('近10日涨停池暂无可用样本');
+    const pct10ByCode = new Map();
+    for (const r of tencentRows || []) {
+      const pct = Number(r.zdf_d10);
+      if (Number.isFinite(pct)) pct10ByCode.set(String(r.code).slice(-6), pct);
+    }
+    tenDay.cohesion = buildTenDayCohesion(recentPools, latestTradeDate, pct10ByCode);
+    sourceStatus.cohesion = {
+      status: 'ok',
+      detail: `${tenDay.cohesion.leaders.length} 只 · 涨停样本 ${tenDay.cohesion.totalHits} 次`,
+    };
+  } catch (err) {
+    tenDay.cohesion = tenDay.cohesion || prevTenDay?.cohesion || null;
+    sourceStatus.cohesion = { status: tenDay.cohesion ? 'stale' : 'error', detail: err?.message || String(err) };
+    errors.push(`10日涨停抱团：${err?.message || err}`);
   }
 
   const sources = [
@@ -1262,13 +1630,16 @@ async function buildSnapshot(prev = null) {
     withSource({ id: 'em_hot', name: '东方财富人气榜' }, sourceStatus.hot_em?.status || 'error', sourceStatus.hot_em?.detail || ''),
     withSource({ id: 'xq_hot', name: '雪球热股榜' }, sourceStatus.hot_xq?.status || 'error', sourceStatus.hot_xq?.detail || ''),
     withSource({ id: 'plates', name: '同花顺概念热榜' }, sourceStatus.plates?.status || 'error', sourceStatus.plates?.detail || ''),
-    withSource({ id: 'history', name: '近五日涨停情绪轨迹' }, sourceStatus.history?.status || 'error', sourceStatus.history?.detail || ''),
+    withSource({ id: 'history', name: '近10日涨停情绪轨迹' }, sourceStatus.history?.status || 'error', sourceStatus.history?.detail || ''),
     withSource({ id: 'previous', name: '昨日涨停接力表现' }, sourceStatus.previous?.status || 'error', sourceStatus.previous?.detail || ''),
+    withSource({ id: 'breadth', name: '全市场涨跌家数' }, sourceStatus.breadth?.status || 'error', sourceStatus.breadth?.detail || ''),
+    withSource({ id: 'tenDay', name: '近10日涨幅榜（腾讯全市场）' }, sourceStatus.tenDay?.status || 'error', sourceStatus.tenDay?.detail || ''),
+    withSource({ id: 'cohesion', name: '近10日涨停抱团' }, sourceStatus.cohesion?.status || 'error', sourceStatus.cohesion?.detail || ''),
   ];
 
   const monthDay = `${latestTradeDate.slice(4, 6)}-${latestTradeDate.slice(6, 8)}`;
   const meta = {
-    version: '1.0.0',
+    version: '1.1.0',
     generatedAt: startedAt.toISOString(),
     latestTradeDate,
     prevTradeDate,
@@ -1291,6 +1662,8 @@ async function buildSnapshot(prev = null) {
     plates,
     previousPerformance,
     history,
+    breadth,
+    tenDay,
   };
 }
 

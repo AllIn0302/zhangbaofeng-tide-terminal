@@ -215,6 +215,9 @@ function sentimentFor(stats, previous, hotStocks, nLists) {
   if (stats.ztCount + stats.dtCount > 0) {
     push('breadth', '涨跌停强弱', `${stats.ztCount}/${stats.dtCount}`, (stats.ztCount / (stats.ztCount + stats.dtCount)) * 100, 0.15);
   }
+  if (stats.breadthUp + stats.breadthDown > 0) {
+    push('advance', '个股涨跌', `${stats.breadthUp}/${stats.breadthDown}`, stats.breadthUpRatio, 0.15);
+  }
   const weightSum = factors.reduce((sum, f) => sum + f.weight, 0) || 1;
   const score = Math.round(factors.reduce((sum, f) => sum + f.score * f.weight, 0) / weightSum);
   let label = '冰点';
@@ -228,6 +231,7 @@ function sentimentFor(stats, previous, hotStocks, nLists) {
   if (stats.sealRate != null) chunks.push(`封板率 ${stats.sealRate.toFixed(1)}%`);
   if (previous && previous.avgPct != null) chunks.push(`昨日涨停溢价 ${fmtPct(previous.avgPct)}`);
   if (previous && previous.promotionRate != null) chunks.push(`晋级率 ${Number(previous.promotionRate).toFixed(1)}%`);
+  if (stats.breadthUp != null && stats.breadthDown != null) chunks.push(`全市场涨 ${stats.breadthUp} / 跌 ${stats.breadthDown}`);
   const lead = chunks.join('，') || '核心数据待补齐';
   let narrative = '';
   if (score >= 65) {
@@ -338,6 +342,9 @@ export function computeModel(data, weightsInput) {
   const zt = data?.zt || [];
   const zb = data?.zb || [];
   const dt = data?.dt || [];
+  const breadth = data?.breadth || null;
+  const tenDay = data?.tenDay || null;
+  const indexList = data?.indices || [];
   const ztByCode = new Map(zt.map((r) => [r.code, r]));
 
   const agg = new Map();
@@ -560,6 +567,40 @@ export function computeModel(data, weightsInput) {
     }
   }
 
+  // 把 10 日榜的标也放进统一股票索引，这样搜索结果、自选和详情抽屉都能直接打开。
+  for (const r of tenDay?.topGainers || []) {
+    if (!r?.code) continue;
+    const stub = {
+      code: r.code, symbol: r.symbol || '', name: r.name || r.code, pct: r.pct ?? null, price: r.price ?? null,
+      limitUp: false, isHot: false, isBroken: false, isLimitDown: false, appear: 0,
+      ranks: {}, pcts: {}, metas: {}, score: null, rank: null, best: null, avg: null, sd: null, consensus: null,
+      concepts: [], tenDayRank: r.rank || null, pct5d: r.pct5d ?? null, pct10d: r.pct10d ?? null,
+      pct20d: r.pct20d ?? null, spark: r.spark || [], listingDaysSeen: r.listingDaysSeen ?? null,
+    };
+    if (!allByCode.has(r.code)) allByCode.set(r.code, stub);
+    else Object.assign(allByCode.get(r.code), {
+      tenDayRank: stub.tenDayRank, pct5d: stub.pct5d, pct10d: stub.pct10d, pct20d: stub.pct20d, spark: stub.spark,
+      listingDaysSeen: stub.listingDaysSeen,
+    });
+  }
+  for (const r of tenDay?.cohesion?.leaders || []) {
+    if (!r?.code) continue;
+    const patch = {
+      limitDays10: r.limitDays || 0, maxLbc10: r.maxLbc || 0, todayLbc: r.todayLbc || null,
+      cohesionRank: r.rank || null,
+    };
+    if (!allByCode.has(r.code)) {
+      allByCode.set(r.code, {
+        code: r.code, symbol: r.symbol || '', name: r.name || r.code, pct: null, price: null,
+        limitUp: false, isHot: false, isBroken: false, isLimitDown: false, appear: 0,
+        ranks: {}, pcts: {}, metas: {}, score: null, rank: null, best: null, avg: null, sd: null, consensus: null,
+        concepts: [], ...patch, pct10d: r.pct10d ?? null,
+      });
+    } else {
+      Object.assign(allByCode.get(r.code), patch, { pct10d: allByCode.get(r.code).pct10d ?? r.pct10d ?? null });
+    }
+  }
+
   const sealRate = zt.length + zb.length > 0 ? Math.round((zt.length / (zt.length + zb.length)) * 1000) / 10 : null;
   const boardCounts = new Map();
   for (const r of zt) {
@@ -568,6 +609,13 @@ export function computeModel(data, weightsInput) {
   }
   const boardStat = [...boardCounts.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh'));
   const threshold = Math.max(2, nLists - 1);
+  const asNum = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+  const shIdx = indexList.find((x) => x.symbol === 'SH000001');
+  const szIdx = indexList.find((x) => x.symbol === 'SZ399001');
+  const shAmount = asNum(shIdx?.amount), szAmount = asNum(szIdx?.amount);
+  const shPrevAmount = asNum(shIdx?.bars?.at(-2)?.amount), szPrevAmount = asNum(szIdx?.bars?.at(-2)?.amount);
+  const marketAmount = shAmount != null && szAmount != null ? shAmount + szAmount : null;
+  const marketAmountPrev = shPrevAmount != null && szPrevAmount != null ? shPrevAmount + szPrevAmount : null;
   const stats = {
     ztCount: zt.length,
     zbCount: zb.length,
@@ -589,6 +637,15 @@ export function computeModel(data, weightsInput) {
     hotUpCount: hotStocks.filter((s) => (s.pct ?? 0) > 0.001).length,
     hotDownCount: hotStocks.filter((s) => (s.pct ?? 0) < -0.001).length,
     avgHotPct: medianOf(hotStocks.map((s) => s.pct)) ?? null,
+    breadthUp: breadth?.up ?? null,
+    breadthDown: breadth?.down ?? null,
+    breadthFlat: breadth?.flat ?? null,
+    breadthUpRatio: breadth?.upRatio ?? null,
+    bigUpCount: breadth?.bigUp ?? null,
+    bigDownCount: breadth?.bigDown ?? null,
+    breadthDate: breadth?.date || null,
+    marketAmount,
+    marketAmountDeltaPct: marketAmount != null && marketAmountPrev ? Math.round((marketAmount / marketAmountPrev - 1) * 1000) / 10 : null,
   };
 
   const doubleEngine = hotStocks.filter((s) => s.limitUp && s.appear >= threshold).sort((a, b) => b.raw - a.raw);
@@ -622,6 +679,8 @@ export function computeModel(data, weightsInput) {
     previous,
     history: data?.history || [],
     indices: data?.indices || [],
+    breadth,
+    tenDay,
     meta: data?.meta || {},
   };
 }
@@ -645,4 +704,4 @@ export function themeSignal(theme) {
   return { label: '概念共振', cls: 'neutral' };
 }
 
-export const MODEL_VERSION = '1.0.0';
+export const MODEL_VERSION = '1.1.0';

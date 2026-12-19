@@ -1,0 +1,1399 @@
+#!/usr/bin/env node
+/**
+ * Zhang Baofeng · 短线情绪终端
+ * 本地数据服务：多源抓取、标准化、缓存与降级。
+ * 仅依赖 Node.js 内置模块。建议 Node.js 20+。
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = path.join(__dirname, 'data');
+const SNAPSHOT_FILE = path.join(DATA_DIR, 'snapshot.json');
+const CONCEPT_CACHE_FILE = path.join(DATA_DIR, 'concept-cache.json');
+const PORT = Number(process.env.PORT || 4780);
+// 默认监听所有网卡，手机连接同一 Wi-Fi 后可直接访问；只想本机访问可设 HOST=127.0.0.1。
+const HOST = process.env.HOST || '0.0.0.0';
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const EASTMONEY_UT = '7eea3edcaed734bea9cbfc24409ed989';
+const TTL_LIVE_MS = 15000;
+const TTL_IDLE_MS = 300000;
+const POOL_CACHE_MS = 60000;
+const CONCEPT_TTL_MS = 10 * 60 * 1000;
+const CONCEPT_CONCURRENCY = 6;
+
+const INDEX_DEFS = [
+  { secid: '1.000001', code: '000001', symbol: 'SH000001', name: '上证指数', short: '上证' },
+  { secid: '0.399001', code: '399001', symbol: 'SZ399001', name: '深证成指', short: '深证' },
+  { secid: '0.399006', code: '399006', symbol: 'SZ399006', name: '创业板指', short: '创业板' },
+  { secid: '1.000688', code: '000688', symbol: 'SH000688', name: '科创50', short: '科创50' },
+  { secid: '0.899050', code: '899050', symbol: 'BJ899050', name: '北证50', short: '北证50' },
+];
+
+const HOT_DEFS = [
+  { key: 'ths_h1', short: '同花顺1H', name: '同花顺人气 · 1小时', src: '同花顺', defaultWeight: 10, color: '#e76445' },
+  { key: 'ths_24h', short: '同花顺24H', name: '同花顺人气 · 24小时', src: '同花顺', defaultWeight: 40, color: '#e9a23b' },
+  { key: 'em', short: '东财人气', name: '东方财富人气榜', src: '东方财富', defaultWeight: 40, color: '#377fc4' },
+  { key: 'xq', short: '雪球热股', name: '雪球热股榜', src: '雪球', defaultWeight: 10, color: '#158c7a' },
+];
+
+/* ----------------------------- 基础工具 ----------------------------- */
+
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+const nowIso = () => new Date().toISOString();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function shanghaiParts(d = new Date()) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const p = Object.fromEntries(fmt.formatToParts(d).filter((x) => x.type !== 'literal').map((x) => [x.type, x.value]));
+  return {
+    year: Number(p.year),
+    month: Number(p.month),
+    day: Number(p.day),
+    hour: Number(p.hour),
+    minute: Number(p.minute),
+    second: Number(p.second),
+  };
+}
+
+function dateKeyFromParts(p) {
+  return `${p.year}${String(p.month).padStart(2, '0')}${String(p.day).padStart(2, '0')}`;
+}
+
+function todayKey(d = new Date()) {
+  return dateKeyFromParts(shanghaiParts(d));
+}
+
+function addDaysKey(key, delta) {
+  const y = Number(key.slice(0, 4));
+  const m = Number(key.slice(4, 6));
+  const d = Number(key.slice(6, 8));
+  const t = new Date(Date.UTC(y, m - 1, d + delta, 12, 0, 0));
+  return `${t.getUTCFullYear()}${String(t.getUTCMonth() + 1).padStart(2, '0')}${String(t.getUTCDate()).padStart(2, '0')}`;
+}
+
+function weekdayOfKey(key) {
+  const y = Number(key.slice(0, 4));
+  const m = Number(key.slice(4, 6));
+  const d = Number(key.slice(6, 8));
+  return new Date(Date.UTC(y, m - 1, d, 12)).getUTCDay();
+}
+
+function isWeekendKey(key) {
+  const w = weekdayOfKey(key);
+  return w === 0 || w === 6;
+}
+
+function isoFromKey(key) {
+  return `${key.slice(0, 4)}-${key.slice(4, 6)}-${key.slice(6, 8)}`;
+}
+
+function keyFromIso(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  return m ? `${m[1]}${m[2]}${m[3]}` : '';
+}
+
+function marketPhase(d = new Date()) {
+  const p = shanghaiParts(d);
+  const key = dateKeyFromParts(p);
+  const dow = weekdayOfKey(key);
+  const mins = p.hour * 60 + p.minute;
+  if (dow === 0 || dow === 6) {
+    return { code: 'weekend', label: '周末休市', isLive: false };
+  }
+  if (mins < 9 * 60 + 15) return { code: 'preopen', label: '未开盘', isLive: false };
+  if (mins < 9 * 60 + 30) return { code: 'auction', label: '集合竞价', isLive: true };
+  if (mins <= 11 * 60 + 30) return { code: 'trading', label: '交易中', isLive: true };
+  if (mins < 13 * 60) return { code: 'lunch', label: '午间休市', isLive: false };
+  if (mins <= 15 * 60 + 5) return { code: 'trading', label: '交易中', isLive: true };
+  return { code: 'closed', label: '已收盘', isLive: false };
+}
+
+function parseTimeNumber(v) {
+  const n = num(v);
+  return n > 0 ? Math.round(n) : null;
+}
+
+function hhmmssFromNumber(v) {
+  if (!v) return '';
+  const s = String(Math.round(Number(v))).padStart(6, '0');
+  return `${s.slice(0, 2)}:${s.slice(2, 4)}:${s.slice(4, 6)}`;
+}
+
+function symbolFromCode(code, exchangeHint) {
+  const c = String(code || '').replace(/\D/g, '').padStart(6, '0').slice(-6);
+  if (exchangeHint === 'SH' || exchangeHint === 'SZ' || exchangeHint === 'BJ') return exchangeHint + c;
+  if (/^(4|8|92)/.test(c)) return 'BJ' + c;
+  if (/^6/.test(c)) return 'SH' + c;
+  return 'SZ' + c;
+}
+
+function code6FromSymbol(sym) {
+  const m = /^(?:SH|SZ|BJ)?(\d{6})$/i.exec(String(sym || '').trim());
+  return m ? m[1] : '';
+}
+
+function secidFromSymbol(sym) {
+  const s = String(sym || '').toUpperCase();
+  if (s.startsWith('SH')) return `1.${s.slice(2)}`;
+  if (s.startsWith('SZ')) return `0.${s.slice(2)}`;
+  if (s.startsWith('BJ')) return `0.${s.slice(2)}`;
+  return '';
+}
+
+function cleanName(n) {
+  return String(n || '').replace(/\s+/g, '').trim();
+}
+
+/* ----------------------------- 网络请求 ----------------------------- */
+
+async function fetchJson(url, opts = {}) {
+  const { method = 'GET', headers = {}, body, timeout = 9000, redirect = 'follow' } = opts;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeout);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        'User-Agent': UA,
+        Accept: 'application/json,text/plain,*/*',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+        ...headers,
+      },
+      body,
+      signal: ctrl.signal,
+      redirect,
+    });
+    if (!res.ok) {
+      let sample = '';
+      try {
+        sample = (await res.text()).replace(/\s+/g, ' ').slice(0, 120);
+      } catch {}
+      throw new Error(`HTTP ${res.status}${sample ? ` · ${sample}` : ''}`);
+    }
+    const text = await res.text();
+    try {
+      return JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch {
+      throw new Error(`上游返回非 JSON：${text.replace(/\s+/g, ' ').slice(0, 100)}`);
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError' || String(err?.message || '').includes('timeout')) {
+      throw new Error(`请求超时（${Math.round(timeout / 100) / 10}s）`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const idx = next++;
+      if (idx >= items.length) break;
+      try {
+        results[idx] = { ok: true, value: await fn(items[idx], idx) };
+      } catch (error) {
+        results[idx] = { ok: false, error };
+      }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/* ----------------------------- 东方财富行情 ----------------------------- */
+
+async function emFetchPool(dateKey, kind) {
+  const map = {
+    ZT: { path: 'getTopicZTPool', sort: 'fbt:asc' },
+    ZB: { path: 'getTopicZBPool', sort: 'zdp:desc' },
+    DT: { path: 'getTopicDTPool', sort: 'fund:asc' },
+  };
+  const cfg = map[kind];
+  const base = `https://push2ex.eastmoney.com/${cfg.path}?ut=${EASTMONEY_UT}&dpt=wz.ztzt&Pageindex=0&pagesize=300&sort=${encodeURIComponent(cfg.sort)}&date=${dateKey}`;
+  let lastErr = new Error('涨停池返回结构异常');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const j = await fetchJson(`${base}&_=${Date.now() + attempt}`, { headers: { Referer: 'https://quote.eastmoney.com/' }, timeout: 10000 });
+      if (!j || !j.data || !Array.isArray(j.data.pool)) throw new Error('涨停池返回结构异常');
+      const tc = Number(j.data.tc);
+      // 上游偶发返回不完整的分页结果（tc 大于实际 pool 长度）；此时重试，不把残缺样本写进快照。
+      if (Number.isFinite(tc) && tc > j.data.pool.length) throw new Error(`涨停池返回不完整：${j.data.pool.length}/${tc}`);
+      return j.data;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await sleep(250 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+function normZtRow(r) {
+  const code = String(r.c || '').padStart(6, '0');
+  const symbol = r.m === 1 ? `SH${code}` : r.m === 0 && !/^(4|8|92)/.test(code) ? `SZ${code}` : symbolFromCode(code);
+  const lbc = Math.max(1, num(r.lbc) || 1);
+  const zttj = r.zttj || {};
+  const highDays = zttj.days && zttj.ct ? `${zttj.days}天${zttj.ct}板` : lbc > 1 ? `${lbc}连板` : '首板';
+  const fbt = parseTimeNumber(r.fbt);
+  const lbt = parseTimeNumber(r.lbt);
+  const zbc = Math.max(0, num(r.zbc));
+  return {
+    code,
+    symbol,
+    name: cleanName(r.n),
+    pct: round2(num(r.zdp)),
+    price: round2(num(r.p) / 1000),
+    amount: num(r.amount),
+    totalCap: num(r.tshare),
+    floatCap: num(r.ltsz),
+    turnover: round2(num(r.hs)),
+    lbc,
+    highDays,
+    firstLimit: fbt,
+    lastLimit: lbt,
+    fund: num(r.fund),
+    zbc,
+    isOneWord: fbt !== null && fbt <= 92500 && zbc === 0,
+    reopened: (fbt !== null && lbt !== null && lbt > fbt) || zbc > 0,
+    industry: cleanName(r.hybk),
+    concepts: [],
+    reason: cleanName(r.hybk) || '—',
+    stats: { days: num(zttj.days), count: num(zttj.ct) },
+  };
+}
+
+function normZbRow(r) {
+  const code = String(r.c || '').padStart(6, '0');
+  return {
+    code,
+    symbol: r.m === 1 ? `SH${code}` : r.m === 0 && !/^(4|8|92)/.test(code) ? `SZ${code}` : symbolFromCode(code),
+    name: cleanName(r.n),
+    pct: round2(num(r.zdp)),
+    price: round2(num(r.p) / 1000),
+    amount: num(r.amount),
+    totalCap: num(r.tshare),
+    floatCap: num(r.ltsz),
+    turnover: round2(num(r.hs)),
+    firstLimit: parseTimeNumber(r.fbt),
+    zbc: Math.max(0, num(r.zbc)),
+    industry: cleanName(r.hybk),
+    amplitude: round2(num(r.zf)),
+  };
+}
+
+function normDtRow(r) {
+  const code = String(r.c || '').padStart(6, '0');
+  return {
+    code,
+    symbol: r.m === 1 ? `SH${code}` : r.m === 0 && !/^(4|8|92)/.test(code) ? `SZ${code}` : symbolFromCode(code),
+    name: cleanName(r.n),
+    pct: round2(num(r.zdp)),
+    price: round2(num(r.p) / 1000),
+    amount: num(r.amount),
+    totalCap: num(r.tshare),
+    floatCap: num(r.ltsz),
+    turnover: round2(num(r.hs)),
+    lastLimit: parseTimeNumber(r.lbt),
+    days: Math.max(1, num(r.days) || 1),
+    industry: cleanName(r.hybk),
+    fund: num(r.fund),
+  };
+}
+
+const poolCache = new Map(); // dateKey -> { at, data }
+
+async function fetchPools(dateKey, { fresh = false } = {}) {
+  const cached = poolCache.get(dateKey);
+  if (!fresh && cached && Date.now() - cached.at < POOL_CACHE_MS) return cached.data;
+  const [ztRaw, zbRaw, dtRaw] = await Promise.all([
+    emFetchPool(dateKey, 'ZT'),
+    emFetchPool(dateKey, 'ZB'),
+    emFetchPool(dateKey, 'DT'),
+  ]);
+  // 上游偶发同一代码重复返回，按证券代码保序去重。
+  const uniqueByCode = (arr) => {
+    const seen = new Set();
+    return arr.filter((x) => {
+      if (!x.code || seen.has(x.code)) return false;
+      seen.add(x.code);
+      return true;
+    });
+  };
+  const data = {
+    date: dateKey,
+    zt: uniqueByCode((ztRaw.pool || []).map(normZtRow)),
+    zb: uniqueByCode((zbRaw.pool || []).map(normZbRow)),
+    dt: uniqueByCode((dtRaw.pool || []).map(normDtRow)),
+  };
+  poolCache.set(dateKey, { at: Date.now(), data });
+  return data;
+}
+
+function normalizeQuoteDiff(diff) {
+  const arr = Array.isArray(diff) ? diff : diff && typeof diff === 'object' ? Object.values(diff) : [];
+  const out = [];
+  for (const x of arr) {
+    const code = String(x?.f12 || '').padStart(6, '0');
+    if (!/^\d{6}$/.test(code)) continue;
+    const rawPrice = x.f2;
+    const rawPct = x.f3;
+    const price = rawPrice === '-' || rawPrice == null || rawPrice === '' ? null : num(rawPrice);
+    const pct = rawPct === '-' || rawPct == null || rawPct === '' ? null : round2(num(rawPct));
+    out.push({
+      code,
+      name: cleanName(x.f14),
+      price,
+      pct,
+      change: x.f4 === '-' || x.f4 == null ? null : round2(num(x.f4)),
+      amount: x.f6 == null ? null : num(x.f6),
+    });
+  }
+  return out;
+}
+
+async function fetchQuotes(symbols) {
+  const unique = [...new Set(symbols.map((s) => String(s || '').toUpperCase()).filter((s) => /^(SH|SZ|BJ)\d{6}$/.test(s)))];
+  if (!unique.length) return new Map();
+  const map = new Map();
+  const chunks = [];
+  for (let i = 0; i < unique.length; i += 75) chunks.push(unique.slice(i, i + 75));
+  const results = await mapLimit(chunks, 2, async (chunk) => {
+    const secids = chunk.map(secidFromSymbol).filter(Boolean).join(',');
+    const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f2,f3,f4,f6,f12,f14&secids=${encodeURIComponent(secids)}`;
+    const j = await fetchJson(url, { headers: { Referer: 'https://guba.eastmoney.com/' }, timeout: 9000 });
+    if (!j || !j.data) throw new Error('行情接口返回结构异常');
+    return normalizeQuoteDiff(j.data.diff);
+  });
+  for (const r of results) {
+    if (r.ok) r.value.forEach((x) => map.set(x.code, x));
+  }
+  if (!map.size) throw new Error(results.map((r) => r.error?.message || '').filter(Boolean).join('；') || '行情接口无有效数据');
+  return map;
+}
+
+/* ----------------------------- 概念 / 题材 ----------------------------- */
+
+const NOISE_EXACT = new Set(
+  `东方财富热股 题材股 风险提示 久不分红 破增发价股 破净股 超跌股 超跌反弹 破发股 融资融券 深股通 沪股通 标准普尔
+   MSCI中国 富时罗素 标普道琼斯A股 机构重仓 基金重仓 QFII重仓 社保重仓 养老金 信托重仓 券商重仓 证金持股 汇金持股
+   养老金持股 券商持股 保险持股 基金增仓 基金减仓 私募新进 私募重仓 股权分散 转债标的 AB股 AH股 B股 GDR 创业板综
+   深成500 上证50 上证180 上证380 中证500 沪深300 央视50 中证1000 深证100R 次新股 新股与次新股 百日新高 高市净率
+   低市净率 高市盈率 低市盈率 高股息 低价股 百元股 小盘股 中盘股 大盘股 小盘价值 小盘成长 中盘价值 中盘成长 大盘价值
+   大盘成长 专精特新 独角兽 注册制次新股 昨日首板 融资标的 融券标的`.split(/\s+/)
+);
+
+function isNoiseConcept(name) {
+  if (!name) return true;
+  if (NOISE_EXACT.has(name)) return true;
+  if (/^(昨日|近期|最近|202\d)/.test(name)) return true;
+  if (/(预增|预减|预盈|预亏|首亏|续亏|扭亏|中报|年报|季报|高换手|高振幅|减持受限|股权质押|送转|_含)/.test(name)) return true;
+  if (/板块$/.test(name)) return true;
+  return false;
+}
+
+let conceptCache = new Map(); // "date|code" -> { at, list }
+let conceptCacheDirty = false;
+
+async function loadConceptCache() {
+  try {
+    const raw = JSON.parse(await fsp.readFile(CONCEPT_CACHE_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (v && Array.isArray(v.list)) conceptCache.set(k, v);
+    }
+  } catch {
+    // 首次启动尚无缓存
+  }
+}
+
+async function persistConceptCache() {
+  if (!conceptCacheDirty) return;
+  conceptCacheDirty = false;
+  try {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    await fsp.writeFile(CONCEPT_CACHE_FILE, JSON.stringify(Object.fromEntries(conceptCache)), 'utf8');
+  } catch (err) {
+    console.warn('[concept cache] 写入失败：', err.message);
+  }
+}
+
+async function fetchConceptList(stock) {
+  const market = stock.symbol.startsWith('SH') ? 1 : 0;
+  const url = `https://push2.eastmoney.com/api/qt/slist/get?spt=3&fltt=1&invt=2&fields=f12,f13,f14,f3&secid=${market}.${stock.code}&pn=1&pz=50&po=1&wbp2u=%7C0%7C0%7C0%7C0&fid=f3&_=${Date.now()}`;
+  const j = await fetchJson(url, { headers: { Referer: 'https://quote.eastmoney.com/' }, timeout: 8000 });
+  const diff = j?.data?.diff;
+  if (!diff) throw new Error('概念接口返回结构异常');
+  const arr = Object.values(diff)
+    .map((x) => ({ name: cleanName(x.f14), pct: round2(num(x.f3) / 100) }))
+    .filter((x) => !isNoiseConcept(x.name));
+  arr.sort((a, b) => b.pct - a.pct);
+  return arr;
+}
+
+async function enrichZtConcepts(dateKey, ztRows, { latestDate = '' } = {}) {
+  const now = Date.now();
+  const records = new Map();
+  const needFetch = [];
+  for (const row of ztRows) {
+    const key = `${dateKey}|${row.code}`;
+    const rec = conceptCache.get(key);
+    const isHistorical = latestDate && dateKey < latestDate;
+    if (rec && (isHistorical || now - rec.at < CONCEPT_TTL_MS)) {
+      records.set(row.code, rec.list);
+    } else {
+      needFetch.push(row);
+    }
+  }
+  let fetched = 0;
+  let failed = 0;
+  const results = await mapLimit(needFetch, CONCEPT_CONCURRENCY, async (row) => {
+    try {
+      const list = await fetchConceptList(row);
+      fetched++;
+      conceptCache.set(`${dateKey}|${row.code}`, { at: Date.now(), list });
+      conceptCacheDirty = true;
+      records.set(row.code, list);
+    } catch (err) {
+      failed++;
+      const rec = conceptCache.get(`${dateKey}|${row.code}`);
+      if (rec) records.set(row.code, rec.list);
+    }
+  });
+  void results;
+  const rows = ztRows.map((row) => {
+    const list = records.get(row.code) || [];
+    return {
+      ...row,
+      concepts: list,
+      reason: list.length ? list.slice(0, 3).map((x) => x.name).join(' · ') : row.industry || '—',
+    };
+  });
+  return {
+    rows,
+    fetched,
+    failed,
+    cacheHits: ztRows.length - needFetch.length,
+    total: ztRows.length,
+    covered: ztRows.filter((r) => (records.get(r.code) || []).length > 0).length,
+  };
+}
+
+async function fetchPlates() {
+  const url = 'https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/plate?type=concept';
+  const j = await fetchJson(url, {
+    headers: { Referer: 'https://dq.10jqka.com.cn/', Accept: 'application/json, text/plain, */*' },
+    timeout: 9000,
+  });
+  if (!j || j.status_code !== 0 || !j.data || !Array.isArray(j.data.plate_list)) {
+    throw new Error(`同花顺概念榜异常：${j?.status_msg || j?.status_code || '无数据'}`);
+  }
+  return j.data.plate_list.map((p, i) => ({
+    code: String(p.code || ''),
+    name: cleanName(p.name),
+    rank: num(p.order) || i + 1,
+    pct: round2(num(p.rise_and_fall)),
+    heat: num(p.rate),
+    rankChange: num(p.hot_rank_chg),
+    hotTag: String(p.hot_tag || ''),
+    tag: String(p.tag || ''),
+    etfName: String(p.etf_name || ''),
+    etfPct: p.etf_rise_and_fall == null ? null : round2(num(p.etf_rise_and_fall)),
+  })).sort((a, b) => a.rank - b.rank);
+}
+
+/* ----------------------------- 热榜数据 ----------------------------- */
+
+async function fetchThsHot(type) {
+  const url = `https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock?stock_type=a&type=${type}&list_type=normal`;
+  const j = await fetchJson(url, {
+    headers: { Referer: 'https://dq.10jqka.com.cn/', Accept: 'application/json, text/plain, */*' },
+    timeout: 9000,
+  });
+  if (!j || j.status_code !== 0 || !j.data || !Array.isArray(j.data.stock_list)) {
+    throw new Error(`同花顺热股榜异常：${j?.status_msg || j?.status_code || '无数据'}`);
+  }
+  return j.data.stock_list
+    .filter((x) => x && x.code)
+    .map((x, i) => {
+      const code = String(x.code).padStart(6, '0');
+      const hint = x.market === 17 ? 'SH' : x.market === 33 ? 'SZ' : undefined;
+      const symbol = symbolFromCode(code, hint);
+      return {
+        rank: num(x.order) || i + 1,
+        code,
+        symbol,
+        name: cleanName(x.name),
+        pct: round2(num(x.rise_and_fall)),
+        price: null,
+        heat: num(x.rate),
+        rankChange: num(x.hot_rank_chg),
+        concepts: (Array.isArray(x.tag?.concept_tag) ? x.tag.concept_tag : []).map((name) => ({ name: cleanName(name) })),
+        popularity: String(x.tag?.popularity_tag || '').replace(/\n/g, ''),
+      };
+    })
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, 100);
+}
+
+async function fetchEmHotRank() {
+  const payload = {
+    appId: 'appId01',
+    globalId: crypto.randomUUID(),
+    marketType: '',
+    pageNo: 1,
+    pageSize: 100,
+  };
+  const j = await fetchJson('https://emappdata.eastmoney.com/stockrank/getAllCurrentList', {
+    method: 'POST',
+    headers: { Referer: 'https://guba.eastmoney.com/rank/', 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeout: 9000,
+  });
+  if (!j || j.status !== 0 || !Array.isArray(j.data) || !j.data.length) {
+    throw new Error(`东财人气榜异常：${j?.message || j?.status || '无数据'}`);
+  }
+  return j.data.sort((a, b) => num(a.rk) - num(b.rk)).slice(0, 100);
+}
+
+let xqCookies = new Map();
+
+function parseSetCookies(res) {
+  const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  for (const line of list) {
+    const first = line.split(';')[0];
+    const idx = first.indexOf('=');
+    if (idx < 1) continue;
+    const k = first.slice(0, idx).trim();
+    const v = first.slice(idx + 1).trim();
+    if (!v) xqCookies.delete(k);
+    else xqCookies.set(k, v);
+  }
+}
+
+function xqCookieHeader() {
+  return [...xqCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function acquireXqCookies() {
+  xqCookies = new Map();
+  let url = 'https://xueqiu.com/';
+  for (let i = 0; i < 4; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    try {
+      const res = await fetch(url, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        signal: ctrl.signal,
+      });
+      parseSetCookies(res);
+      const loc = res.headers.get('location');
+      if (res.status >= 300 && res.status < 400 && loc) {
+        await res.arrayBuffer().catch(() => {});
+        url = new URL(loc, url).toString();
+        continue;
+      }
+      await res.arrayBuffer().catch(() => {});
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (!xqCookies.has('xq_a_token')) throw new Error('未能取得雪球匿名访问 Cookie');
+}
+
+async function fetchXqHot() {
+  if (!xqCookies.has('xq_a_token')) await acquireXqCookies();
+  const request = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    try {
+      const res = await fetch('https://stock.xueqiu.com/v5/stock/hot_stock/list.json?size=8&_type=12&type=12', {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'application/json',
+          Referer: 'https://www.xueqiu.com/',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: xqCookieHeader(),
+        },
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      let j = null;
+      try {
+        j = JSON.parse(text);
+      } catch {}
+      return { status: res.status, j, text };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  let result = await request();
+  if (result.status !== 200 || !result.j || result.j.error_code) {
+    await acquireXqCookies();
+    result = await request();
+  }
+  if (result.status !== 200 || !result.j || result.j.error_code || !Array.isArray(result.j.data?.items)) {
+    throw new Error(`雪球热股榜异常：${result.j?.error_description || `HTTP ${result.status}`}`);
+  }
+  const items = result.j.data.items.filter((x) => /^(SH|SZ|BJ)\d{6}$/.test(String(x.code || '')));
+  return items.slice(0, 8).map((x, i) => {
+    const symbol = String(x.code).toUpperCase();
+    const code = symbol.slice(2);
+    return {
+      rank: i + 1,
+      code,
+      symbol,
+      name: cleanName(x.name),
+      pct: round2(num(x.percent)),
+      price: x.current == null ? null : round2(num(x.current)),
+      heat: x.value == null ? null : num(x.value),
+      rankChange: num(x.rank_change),
+      concepts: [],
+      popularity: '',
+    };
+  });
+}
+
+async function buildHotLists(prevLists = []) {
+  const prevByKey = new Map((prevLists || []).map((l) => [l.key, l]));
+  const status = {};
+  const [h1r, h24r, emr, xqr] = await Promise.allSettled([
+    fetchThsHot('hour'),
+    fetchThsHot('day'),
+    fetchEmHotRank(),
+    fetchXqHot(),
+  ]);
+
+  let emItems = null;
+  let emError = '';
+  if (emr.status === 'fulfilled') {
+    try {
+      const rankRows = emr.value;
+      const symbols = rankRows.map((x) => String(x.sc || '').toUpperCase());
+      const quotes = await fetchQuotes(symbols);
+      emItems = rankRows
+        .map((x, i) => {
+          const symbol = String(x.sc || '').toUpperCase();
+          const code = symbol.slice(2);
+          const q = quotes.get(code);
+          if (!q) return null;
+          return {
+            rank: num(x.rk) || i + 1,
+            code,
+            symbol,
+            name: q.name || code,
+            pct: q.pct,
+            price: q.price,
+            heat: null,
+            rankChange: null,
+            concepts: [],
+            popularity: '',
+          };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 100);
+      status.em = { status: 'ok', error: '' };
+    } catch (err) {
+      emError = err?.message || String(err);
+    }
+  } else {
+    emError = emr.reason?.message || String(emr.reason || '未知错误');
+  }
+
+  const raw = {
+    ths_h1: { items: h1r.status === 'fulfilled' ? h1r.value : null, error: h1r.status === 'rejected' ? h1r.reason?.message : '' },
+    ths_24h: { items: h24r.status === 'fulfilled' ? h24r.value : null, error: h24r.status === 'rejected' ? h24r.reason?.message : '' },
+    em: { items: emItems, error: emItems ? '' : emError || '东财人气榜抓取失败' },
+    xq: { items: xqr.status === 'fulfilled' ? xqr.value : null, error: xqr.status === 'rejected' ? xqr.reason?.message : '' },
+  };
+
+  const lists = [];
+  for (const def of HOT_DEFS) {
+    const r = raw[def.key];
+    if (Array.isArray(r.items) && r.items.length) {
+      lists.push({ ...def, items: r.items });
+      status[def.key] = { status: 'ok', error: '' };
+    } else if (prevByKey.has(def.key)) {
+      const prev = prevByKey.get(def.key);
+      lists.push({ ...def, items: prev.items || [] });
+      status[def.key] = { status: 'stale', error: r.error || '本次抓取失败，沿用上次快照' };
+    } else {
+      status[def.key] = { status: 'error', error: r.error || '无数据' };
+    }
+  }
+  return { lists, status };
+}
+
+/* ----------------------------- 指数与交易日历 ----------------------------- */
+
+async function fetchKline(def) {
+  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${def.secid}&klt=101&fqt=1&lmt=90&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61`;
+  const j = await fetchJson(url, { headers: { Referer: 'https://quote.eastmoney.com/' }, timeout: 10000 });
+  const rows = j?.data?.klines;
+  if (!Array.isArray(rows)) throw new Error('指数 K 线返回结构异常');
+  return rows.map((line) => {
+    const p = String(line).split(',');
+    return {
+      date: p[0],
+      open: num(p[1]),
+      close: num(p[2]),
+      high: num(p[3]),
+      low: num(p[4]),
+      amount: num(p[6]),
+      pct: round2(num(p[8])),
+    };
+  }).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x.date));
+}
+
+async function loadIndices() {
+  const secids = INDEX_DEFS.map((x) => x.secid).join(',');
+  const realtimeUrl = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f2,f3,f4,f6,f12,f14&secids=${encodeURIComponent(secids)}`;
+  const [realRes, ...klineSettled] = await Promise.allSettled([
+    fetchJson(realtimeUrl, { headers: { Referer: 'https://quote.eastmoney.com/' }, timeout: 9000 }),
+    ...INDEX_DEFS.map((d) => fetchKline(d)),
+  ]);
+  const quoteMap = new Map();
+  if (realRes.status === 'fulfilled') {
+    const diff = realRes.value?.data?.diff;
+    const arr = Array.isArray(diff) ? diff : diff && typeof diff === 'object' ? Object.values(diff) : [];
+    for (const x of arr) quoteMap.set(String(x.f12 || '').padStart(6, '0'), x);
+  }
+  const indices = INDEX_DEFS.map((def, i) => {
+    const k = klineSettled[i];
+    const bars = k.status === 'fulfilled' ? k.value : [];
+    const q = quoteMap.get(def.code);
+    const lastBar = bars.length ? bars[bars.length - 1] : null;
+    const prevBar = bars.length > 1 ? bars[bars.length - 2] : null;
+    let pct = q && q.f3 != null && q.f3 !== '-' ? round2(num(q.f3)) : lastBar?.pct ?? null;
+    let price = q && q.f2 != null && q.f2 !== '-' ? num(q.f2) : lastBar?.close ?? null;
+    if (pct == null && lastBar && prevBar && prevBar.close) pct = round2((lastBar.close - prevBar.close) / prevBar.close * 100);
+    return {
+      ...def,
+      name: q?.f14 || def.name,
+      price,
+      pct,
+      change: q && q.f4 != null && q.f4 !== '-' ? round2(num(q.f4)) : (lastBar && prevBar ? round2(lastBar.close - prevBar.close) : null),
+      amount: q && q.f6 != null && q.f6 !== '-' ? num(q.f6) : lastBar?.amount ?? null,
+      bars: bars.slice(-16),
+      dates: bars.map((b) => b.date),
+      spark: bars.slice(-16).map((b) => b.close),
+      klineOk: bars.length > 0,
+    };
+  });
+  const allDates = [...new Set(indices.flatMap((x) => x.dates))].sort();
+  const calendarDates = [...new Set(indices.flatMap((x) => x.dates.map(keyFromIso)).filter(Boolean))].sort();
+  return { indices, calendarDates, allDates };
+}
+
+/* ----------------------------- 历史与接力 ----------------------------- */
+
+function summarizePools(pools) {
+  const zt = pools.zt || [];
+  const zb = pools.zb || [];
+  const dt = pools.dt || [];
+  const ztCount = zt.length;
+  const zbCount = zb.length;
+  return {
+    date: pools.date,
+    ztCount,
+    zbCount,
+    dtCount: dt.length,
+    sealRate: ztCount + zbCount > 0 ? Math.round(ztCount / (ztCount + zbCount) * 1000) / 10 : null,
+    maxLbc: ztCount ? Math.max(...zt.map((x) => x.lbc || 0)) : 0,
+    lianCount: zt.filter((x) => (x.lbc || 0) >= 2).length,
+    yiziCount: zt.filter((x) => x.isOneWord).length,
+    fundTotal: zt.reduce((s, x) => s + (x.fund || 0), 0),
+  };
+}
+
+async function resolveCalendar(latestFromIndex, prevSnapshot) {
+  if (Array.isArray(latestFromIndex) && latestFromIndex.length) {
+    return { calendarDates: latestFromIndex, latestTradeDate: latestFromIndex[latestFromIndex.length - 1] };
+  }
+  if (prevSnapshot?.meta?.calendarDates?.length) {
+    return { calendarDates: prevSnapshot.meta.calendarDates, latestTradeDate: prevSnapshot.meta.latestTradeDate };
+  }
+  // 兜底：向前寻找最近有涨停数据的交易日
+  const today = todayKey();
+  for (let i = 0; i < 16; i++) {
+    const k = addDaysKey(today, -i);
+    if (isWeekendKey(k)) continue;
+    try {
+      const raw = await emFetchPool(k, 'ZT');
+      if (Array.isArray(raw.pool) && raw.pool.length) return { calendarDates: [k], latestTradeDate: k };
+    } catch {}
+  }
+  return { calendarDates: [], latestTradeDate: prevSnapshot?.meta?.latestTradeDate || todayKey() };
+}
+
+async function buildHistory(calendarDates, latestTradeDate, latestPools) {
+  const dates = calendarDates.filter((d) => d <= latestTradeDate).slice(-5);
+  if (!dates.length) return [];
+  const results = await mapLimit(dates, 2, async (d) => {
+    if (d === latestTradeDate) return summarizePools({ ...latestPools, date: d });
+    const p = await fetchPools(d);
+    return summarizePools(p);
+  });
+  const out = [];
+  results.forEach((r, i) => {
+    if (r.ok && r.value) out.push(r.value);
+  });
+  return out;
+}
+
+async function buildPreviousPerformance(calendarDates, latestTradeDate, currentZt) {
+  const prior = calendarDates.filter((d) => d < latestTradeDate);
+  const prevDate = prior.length ? prior[prior.length - 1] : addDaysKey(latestTradeDate, -1);
+  try {
+    const prev = await fetchPools(prevDate);
+    const prevZt = prev.zt || [];
+    const symbols = prevZt.map((x) => x.symbol);
+    let qmap = new Map();
+    let quoteError = '';
+    try {
+      qmap = await fetchQuotes(symbols);
+    } catch (err) {
+      quoteError = err?.message || String(err);
+    }
+    const validPcts = prevZt.map((x) => qmap.get(x.code)?.pct).filter((v) => v != null && Number.isFinite(v));
+    const avgPct = validPcts.length ? validPcts.reduce((a, b) => a + b, 0) / validPcts.length : null;
+    const upCount = validPcts.filter((v) => v > 0).length;
+    const downCount = validPcts.filter((v) => v < 0).length;
+    const flatCount = validPcts.length - upCount - downCount;
+    const currentCodes = new Set((currentZt || []).map((x) => x.code));
+    const promoted = prevZt.filter((x) => currentCodes.has(x.code)).length;
+    return {
+      date: prevDate,
+      prevCount: prevZt.length,
+      validQuoteCount: validPcts.length,
+      avgPct: avgPct == null ? null : round2(avgPct),
+      upCount,
+      downCount,
+      flatCount,
+      redRate: validPcts.length ? round2(upCount / validPcts.length * 100) : null,
+      promoted,
+      promotionRate: prevZt.length ? round2(promoted / prevZt.length * 100) : null,
+      quoteError: quoteError || '',
+      sample: prevZt.slice(0, 10).map((x) => x.name),
+    };
+  } catch (err) {
+    return { date: prevDate, error: err?.message || String(err), prevCount: 0, avgPct: null, promotionRate: null };
+  }
+}
+
+/* ----------------------------- 汇总快照 ----------------------------- */
+
+let snapshot = null;
+let snapshotLoadedAt = 0;
+let lastAttemptAt = 0;
+let pendingRefresh = null;
+
+function sourceEntry(id, name, status, detail = '') {
+  return { id, name, status, detail };
+}
+
+function withSource(base, status, detail = '') {
+  return { ...base, status, detail };
+}
+
+async function buildSnapshot(prev = null) {
+  const startedAt = new Date();
+  const errors = [];
+  const sourceStatus = {};
+  let idxBundle = null;
+  try {
+    idxBundle = await loadIndices();
+    sourceStatus.index = { status: idxBundle.indices.some((x) => x.price != null) ? 'ok' : 'stale', detail: '' };
+  } catch (err) {
+    idxBundle = null;
+    sourceStatus.index = { status: prev ? 'stale' : 'error', detail: err?.message || String(err) };
+    errors.push(`指数与交易日历：${err?.message || err}`);
+  }
+  const indices = idxBundle?.indices || prev?.indices || [];
+  const resolved = await resolveCalendar(idxBundle?.calendarDates, prev);
+  const calendarDates = idxBundle?.calendarDates?.length ? idxBundle.calendarDates : resolved.calendarDates;
+  const latestTradeDate = idxBundle?.calendarDates?.length
+    ? idxBundle.calendarDates[idxBundle.calendarDates.length - 1]
+    : resolved.latestTradeDate;
+  const priorDates = calendarDates.filter((d) => d < latestTradeDate);
+  const prevTradeDate = priorDates.length ? priorDates[priorDates.length - 1] : addDaysKey(latestTradeDate, -1);
+
+  // 最新交易日的三张池
+  let pools = null;
+  try {
+    pools = await fetchPools(latestTradeDate, { fresh: true });
+    sourceStatus.pools = { status: 'ok', detail: `涨停 ${pools.zt.length} · 炸板 ${pools.zb.length} · 跌停 ${pools.dt.length}` };
+  } catch (err) {
+    sourceStatus.pools = { status: prev ? 'stale' : 'error', detail: err?.message || String(err) };
+    errors.push(`涨停池：${err?.message || err}`);
+    if (prev) {
+      pools = {
+        date: prevTradeDate,
+        zt: (prev.zt || []).map((x) => ({ ...x, concepts: x.concepts || [] })),
+        zb: prev.zb || [],
+        dt: prev.dt || [],
+      };
+    } else {
+      pools = { date: latestTradeDate, zt: [], zb: [], dt: [] };
+    }
+  }
+
+  // 概念标签（涨停原因）
+  let zt = pools.zt || [];
+  let conceptStats = { fetched: 0, failed: 0, cacheHits: 0, total: zt.length, covered: 0 };
+  try {
+    const enriched = await enrichZtConcepts(latestTradeDate, zt, { latestDate: latestTradeDate });
+    zt = enriched.rows;
+    conceptStats = {
+      fetched: enriched.fetched,
+      failed: enriched.failed,
+      cacheHits: enriched.cacheHits,
+      total: enriched.total,
+      covered: enriched.covered,
+    };
+    sourceStatus.concepts = {
+      status: enriched.failed > 0 ? (enriched.covered ? 'partial' : 'error') : 'ok',
+      detail: `覆盖 ${enriched.covered}/${enriched.total} 只`,
+    };
+  } catch (err) {
+    sourceStatus.concepts = { status: 'error', detail: err?.message || String(err) };
+    errors.push(`概念标签：${err?.message || err}`);
+  }
+
+  // 四份人气/热股榜单
+  let hot = { lists: [] };
+  try {
+    const built = await buildHotLists(prev?.hot?.lists || []);
+    hot = { lists: built.lists };
+    for (const def of HOT_DEFS) {
+      const st = built.status[def.key] || { status: 'error', error: '无数据' };
+      sourceStatus[`hot_${def.key}`] = {
+        status: st.status === 'ok' ? 'ok' : st.status === 'stale' ? 'stale' : 'error',
+        detail: st.error || `${built.lists.find((l) => l.key === def.key)?.items?.length || 0} 只`,
+      };
+      if (st.status !== 'ok') errors.push(`${def.name}：${st.error || '抓取失败'}`);
+    }
+  } catch (err) {
+    sourceStatus.hot = { status: prev ? 'stale' : 'error', detail: err?.message || String(err) };
+    errors.push(`热榜：${err?.message || err}`);
+    hot = { lists: prev?.hot?.lists || [] };
+  }
+
+  // 概念板块热榜
+  let plates = [];
+  try {
+    plates = await fetchPlates();
+    sourceStatus.plates = { status: plates.length ? 'ok' : 'error', detail: `${plates.length} 个概念` };
+    if (!plates.length) throw new Error('无数据');
+  } catch (err) {
+    sourceStatus.plates = { status: prev?.plates?.length ? 'stale' : 'error', detail: err?.message || String(err) };
+    plates = prev?.plates || [];
+    errors.push(`概念热榜：${err?.message || err}`);
+  }
+
+  // 历史（最近五个交易日）
+  let history = [];
+  try {
+    history = await buildHistory(calendarDates, latestTradeDate, { ...pools, zt, date: latestTradeDate });
+    if (history.length) sourceStatus.history = { status: 'ok', detail: `${history.length} 个交易日` };
+  } catch (err) {
+    history = prev?.history || [];
+    sourceStatus.history = { status: history.length ? 'stale' : 'error', detail: err?.message || String(err) };
+  }
+
+  // 昨日涨停今日表现
+  let previousPerformance = null;
+  try {
+    previousPerformance = await buildPreviousPerformance(calendarDates, latestTradeDate, zt);
+    sourceStatus.previous = {
+      status: previousPerformance && previousPerformance.prevCount ? 'ok' : 'error',
+      detail: previousPerformance?.error || previousPerformance?.quoteError || `${previousPerformance?.prevCount || 0} 只样本`,
+    };
+  } catch (err) {
+    sourceStatus.previous = { status: 'error', detail: err?.message || String(err) };
+    previousPerformance = prev?.previousPerformance || null;
+    errors.push(`昨日涨停表现：${err?.message || err}`);
+  }
+
+  const sources = [
+    withSource({ id: 'index', name: '主要指数与交易日历' }, sourceStatus.index?.status || 'error', sourceStatus.index?.detail || ''),
+    withSource({ id: 'pools', name: '东财涨停 / 炸板 / 跌停池' }, sourceStatus.pools?.status || 'error', sourceStatus.pools?.detail || ''),
+    withSource({ id: 'concepts', name: '东财个股概念' }, sourceStatus.concepts?.status || 'error', sourceStatus.concepts?.detail || ''),
+    withSource({ id: 'ths_h1', name: '同花顺热股 · 1小时' }, sourceStatus.hot_ths_h1?.status || 'error', sourceStatus.hot_ths_h1?.detail || ''),
+    withSource({ id: 'ths_24h', name: '同花顺热股 · 24小时' }, sourceStatus.hot_ths_24h?.status || 'error', sourceStatus.hot_ths_24h?.detail || ''),
+    withSource({ id: 'em_hot', name: '东方财富人气榜' }, sourceStatus.hot_em?.status || 'error', sourceStatus.hot_em?.detail || ''),
+    withSource({ id: 'xq_hot', name: '雪球热股榜' }, sourceStatus.hot_xq?.status || 'error', sourceStatus.hot_xq?.detail || ''),
+    withSource({ id: 'plates', name: '同花顺概念热榜' }, sourceStatus.plates?.status || 'error', sourceStatus.plates?.detail || ''),
+    withSource({ id: 'history', name: '近五日涨停情绪轨迹' }, sourceStatus.history?.status || 'error', sourceStatus.history?.detail || ''),
+    withSource({ id: 'previous', name: '昨日涨停接力表现' }, sourceStatus.previous?.status || 'error', sourceStatus.previous?.detail || ''),
+  ];
+
+  const monthDay = `${latestTradeDate.slice(4, 6)}-${latestTradeDate.slice(6, 8)}`;
+  const meta = {
+    version: '1.0.0',
+    generatedAt: startedAt.toISOString(),
+    latestTradeDate,
+    prevTradeDate,
+    calendarDates: calendarDates.slice(-90),
+    archiveStartDate: calendarDates[0] || latestTradeDate,
+    market: marketPhase(startedAt),
+    sources,
+    warnings: errors,
+    dataLabel: `${monthDay} 收盘`,
+    conceptStats,
+  };
+
+  return {
+    meta,
+    indices,
+    zt: zt.map((x) => ({ ...x, limitUp: true })),
+    zb: pools.zb || [],
+    dt: pools.dt || [],
+    hot,
+    plates,
+    previousPerformance,
+    history,
+  };
+}
+
+async function loadInitialSnapshot() {
+  try {
+    const raw = await fsp.readFile(SNAPSHOT_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.meta && Array.isArray(parsed.zt)) {
+      snapshot = parsed;
+      snapshotLoadedAt = Date.now();
+      lastAttemptAt = Date.parse(parsed.meta.generatedAt) || 0;
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function saveSnapshot(data) {
+  try {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    await fsp.writeFile(SNAPSHOT_FILE, JSON.stringify(data), 'utf8');
+  } catch (err) {
+    console.warn('[snapshot] 写入失败：', err.message);
+  }
+}
+
+function ttlNow() {
+  return marketPhase().isLive ? TTL_LIVE_MS : TTL_IDLE_MS;
+}
+
+async function refreshSnapshot(force = false) {
+  const now = Date.now();
+  // 公网访问时避免恶意或误触发的连续强制刷新打爆上游；5 秒内重复 force 会自动降级为普通请求。
+  if (force && now - lastAttemptAt < 5000) force = false;
+  if (!force && snapshot && now - lastAttemptAt < ttlNow() && now > lastAttemptAt) return snapshot;
+  if (pendingRefresh) return pendingRefresh;
+  pendingRefresh = (async () => {
+    lastAttemptAt = Date.now();
+    try {
+      const next = await buildSnapshot(snapshot);
+      snapshot = next;
+      await saveSnapshot(next);
+      await persistConceptCache();
+      return next;
+    } catch (err) {
+      console.error('[refresh] 全量刷新失败：', err);
+      if (snapshot) {
+        snapshot.meta.warnings = [...(snapshot.meta.warnings || []), `刷新失败，继续展示上次快照：${err.message}`];
+        return snapshot;
+      }
+      throw err;
+    } finally {
+      pendingRefresh = null;
+    }
+  })();
+  return pendingRefresh;
+}
+
+async function getDayBundle(dateKey) {
+  if (!/^\d{8}$/.test(dateKey)) throw Object.assign(new Error('日期格式应为 YYYYMMDD'), { statusCode: 400 });
+  if (!snapshot?.meta?.latestTradeDate) await refreshSnapshot(false);
+  const meta = snapshot.meta;
+  if (dateKey > meta.latestTradeDate) {
+    throw Object.assign(new Error('所选日期晚于最新可用交易日'), { statusCode: 400 });
+  }
+  const known = Array.isArray(meta.calendarDates) && meta.calendarDates.includes(dateKey);
+  if (!known && meta.archiveStartDate && dateKey >= meta.archiveStartDate) {
+    return {
+      date: dateKey,
+      nonTrading: true,
+      zt: [],
+      zb: [],
+      dt: [],
+      note: '该日期不是交易日，请选择交易日。',
+    };
+  }
+  if (dateKey === meta.latestTradeDate) {
+    return {
+      date: dateKey,
+      nonTrading: false,
+      zt: snapshot.zt || [],
+      zb: snapshot.zb || [],
+      dt: snapshot.dt || [],
+      isLatest: true,
+    };
+  }
+  let pools;
+  try {
+    pools = await fetchPools(dateKey);
+  } catch (err) {
+    throw Object.assign(new Error(`历史交易日数据获取失败：${err.message}`), { statusCode: 502 });
+  }
+  let zt = pools.zt || [];
+  let ztEnriched = zt;
+  try {
+    const enriched = await enrichZtConcepts(dateKey, zt, { latestDate: meta.latestTradeDate });
+    ztEnriched = enriched.rows;
+    await persistConceptCache();
+  } catch {}
+  return {
+    date: dateKey,
+    nonTrading: false,
+    isLatest: false,
+    zt: ztEnriched,
+    zb: pools.zb || [],
+    dt: pools.dt || [],
+  };
+}
+
+/* ----------------------------- HTTP 服务 ----------------------------- */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+};
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  const req = res.req;
+  const acceptsGzip = req && /\bgzip\b/i.test(req.headers['accept-encoding'] || '');
+  if (acceptsGzip && body.length > 1024) {
+    const gz = zlib.gzipSync(Buffer.from(body), { level: 6 });
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Content-Length': gz.length,
+      'Vary': 'Accept-Encoding',
+      'Cache-Control': 'no-store, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, max-age=0',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+async function serveStatic(req, res, pathname) {
+  let rel = pathname === '/' ? '/index.html' : pathname;
+  try {
+    rel = decodeURIComponent(rel);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  const abs = path.resolve(PUBLIC_DIR, '.' + rel);
+  if (abs !== PUBLIC_DIR && !abs.startsWith(PUBLIC_DIR + path.sep)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+  let stat;
+  try {
+    stat = await fsp.stat(abs);
+    if (!stat.isFile()) throw new Error('not file');
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 · 未找到资源');
+    return;
+  }
+  const ext = path.extname(abs).toLowerCase();
+  const body = await fsp.readFile(abs);
+  const compressible = ['.html', '.css', '.js', '.mjs', '.json', '.svg'].includes(ext);
+  const acceptsGzip = /\bgzip\b/i.test(req.headers['accept-encoding'] || '');
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': body.length,
+    'Cache-Control': ['.html', '.css', '.js'].includes(ext) ? 'no-cache' : 'public, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  if (ext === '.html') {
+    headers['Content-Security-Policy'] =
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; base-uri 'self'; form-action 'self'";
+  }
+  if (compressible && acceptsGzip && body.length > 512) {
+    const gz = zlib.gzipSync(body, { level: 8 });
+    res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': gz.length, 'Vary': 'Accept-Encoding' });
+    if (req.method === 'HEAD') return res.end();
+    return res.end(gz);
+  }
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') return res.end();
+  res.end(body);
+}
+
+async function handleRequest(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+  const p = url.pathname;
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+  }
+  try {
+    if (p === '/api/health' || p === '/api/status') {
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'tide-terminal',
+        version: '1.0.0',
+        generatedAt: snapshot?.meta?.generatedAt || null,
+        latestTradeDate: snapshot?.meta?.latestTradeDate || null,
+        snapshotAgeSeconds: snapshot ? Math.round((Date.now() - Date.parse(snapshot.meta.generatedAt)) / 1000) : null,
+        refreshing: Boolean(pendingRefresh),
+      });
+    }
+    if (p === '/api/bootstrap') {
+      const force = url.searchParams.get('force') === '1';
+      const data = await refreshSnapshot(force);
+      return sendJson(res, 200, { ok: true, data });
+    }
+    if (p === '/api/day') {
+      const iso = url.searchParams.get('date') || '';
+      const key = /^\d{8}$/.test(iso) ? iso : keyFromIso(iso);
+      if (!key) return sendJson(res, 400, { ok: false, error: '缺少或无效的 date 参数，应为 YYYY-MM-DD 或 YYYYMMDD' });
+      const data = await getDayBundle(key);
+      return sendJson(res, 200, { ok: true, data });
+    }
+    if (p === '/api/watch') {
+      const raw = url.searchParams.get('symbols') || '';
+      const symbols = raw.split(',').map((s) => s.trim().toUpperCase()).filter((s) => /^(SH|SZ|BJ)\d{6}$/.test(s)).slice(0, 80);
+      if (!symbols.length) return sendJson(res, 200, { ok: true, data: [] });
+      const q = await fetchQuotes(symbols);
+      const data = [...q.values()].map((x) => ({
+        ...x,
+        symbol: [...symbols].find((s) => s.endsWith(x.code)) || symbolFromCode(x.code),
+      }));
+      return sendJson(res, 200, { ok: true, data });
+    }
+    return await serveStatic(req, res, p);
+  } catch (err) {
+    console.error(`[http] ${p}`, err);
+    if (p.startsWith('/api/')) return sendJson(res, err.statusCode || 500, { ok: false, error: err?.message || String(err) });
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('500 · 服务暂时不可用');
+  }
+}
+
+async function main() {
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  await loadConceptCache();
+  await loadInitialSnapshot();
+  if (!snapshot || Date.now() - Date.parse(snapshot.meta.generatedAt) > ttlNow()) {
+    try {
+      await refreshSnapshot(true);
+    } catch (err) {
+      console.error('[startup] 首次数据抓取失败：', err.message);
+    }
+  }
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error('[unhandled]', err);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+  });
+  server.listen(PORT, HOST, () => {
+    console.log(`\n  Zhang Baofeng · 短线情绪终端`);
+    if (HOST === '0.0.0.0' || HOST === '::') {
+      console.log(`  本机： http://127.0.0.1:${PORT}`);
+      const lan = [];
+      for (const addrs of Object.values(os.networkInterfaces())) {
+        for (const addr of addrs || []) {
+          if (addr.family === 'IPv4' && !addr.internal) lan.push(addr.address);
+        }
+      }
+      for (const ip of [...new Set(lan)]) console.log(`  手机（同一 Wi-Fi）： http://${ip}:${PORT}`);
+    } else {
+      console.log(`  ➜  http://${HOST}:${PORT}`);
+    }
+    console.log('');
+    console.log(`  最新交易日：${snapshot?.meta?.latestTradeDate || '—'}  |  自动刷新：交易时段 15s / 非交易时段 5min\n`);
+  });
+  // 保持快照预热：没有访客时也在后台刷新，公网隧道首屏就不用等上游抓取。
+  const keepWarm = setInterval(() => {
+    if (pendingRefresh || !snapshot) return;
+    if (Date.now() - lastAttemptAt < 15000) return;
+    const ttl = ttlNow();
+    const age = Date.now() - Date.parse(snapshot.meta.generatedAt);
+    const threshold = ttl > 60000 ? ttl - 60000 : ttl * 0.8;
+    if (age >= threshold) refreshSnapshot(true).catch(() => {});
+  }, 5000);
+  if (typeof keepWarm.unref === 'function') keepWarm.unref();
+  const shutdown = () => {
+    persistConceptCache().finally(() => server.close(() => process.exit(0)));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+export { main, refreshSnapshot, buildSnapshot, snapshot };

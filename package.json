@@ -1,0 +1,18 @@
+{
+  "name": "tide-terminal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zhang Baofeng · A 股短线情绪终端：涨停梯队、四源人气热榜与共振雷达的本地一体化看板",
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "powershell -NoProfile -ExecutionPolicy Bypass -File tests\\check.ps1",
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File tests\\run-smoke.ps1"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

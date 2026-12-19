@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="Zhang Baofeng：把 A 股涨停梯队与同花顺、东方财富、雪球人气热榜合在一起的本机短线情绪终端。" />
+    <title>Zhang Baofeng · 短线情绪终端</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/js/app.js"></script>
+  </head>
+  <body>
+    <div id="app" class="app">
+      <aside id="sidebar" class="sidebar" aria-label="主导航"></aside>
+      <button type="button" id="sidebarScrim" class="sidebar-scrim" data-action="close-sidebar" aria-label="关闭导航"></button>
+      <div class="main-shell">
+        <header id="topbar" class="topbar"></header>
+        <main id="view" class="view" tabindex="-1">
+          <div class="boot-screen">
+            <div class="boot-logo">Zhang Baofeng</div>
+            <div class="boot-sub">SENTIMENT TERMINAL</div>
+            <div class="boot-line"><i></i></div>
+            <p>正在汇总今日市场情绪与四榜人气…</p>
+          </div>
+        </main>
+        <footer class="app-footer">
+          <span>Zhang Baofeng <em>·</em> 短线情绪终端</span>
+          <span>数据来自公开行情接口，仅供研究参考，不构成任何投资建议。</span>
+        </footer>
+      </div>
+    </div>
+    <nav id="mobileTabbar" class="mobile-tabbar" aria-label="手机快捷导航"></nav>
+    <div id="drawerRoot"></div>
+    <div id="modalRoot"></div>
+    <div id="toastRoot" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+    <div id="loadingBar" aria-hidden="true"></div>
+    <noscript>Zhang Baofeng · 短线情绪终端需要启用 JavaScript 才能运行。</noscript>
+  </body>
+</html>

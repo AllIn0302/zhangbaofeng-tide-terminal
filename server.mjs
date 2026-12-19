@@ -778,6 +778,133 @@ async function fetchKline(def) {
   }).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x.date));
 }
 
+// 东方财富部分指数接口会拒绝海外机房 IP；Render 上改用腾讯/新浪的公开接口兜底。
+function parseTencentKline(rows) {
+  if (!Array.isArray(rows)) return [];
+  const parse = (v) => {
+    const n = Number(v);
+    return v !== '' && v != null && Number.isFinite(n) ? n : null;
+  };
+  const bars = [];
+  let prevClose = null;
+  for (const row of rows) {
+    if (!Array.isArray(row) || !/^\d{4}-\d{2}-\d{2}$/.test(String(row[0]))) continue;
+    const close = parse(row[2]);
+    if (close == null) continue;
+    bars.push({
+      date: String(row[0]),
+      open: parse(row[1]) ?? close,
+      close,
+      high: parse(row[3]) ?? close,
+      low: parse(row[4]) ?? close,
+      amount: null,
+      pct: prevClose ? round2((close - prevClose) / prevClose * 100) : null,
+    });
+    prevClose = close;
+  }
+  return bars;
+}
+
+async function fetchSinaIndexKline(symbol) {
+  const url = `https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData?symbol=${encodeURIComponent(symbol)}&scale=240&ma=no&datalen=90`;
+  const text = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(9000),
+  }).then((r) => { if (!r.ok) throw new Error(`Sina HTTP ${r.status}`); return r.text(); });
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start < 0 || end < start) return [];
+  let rows;
+  try { rows = JSON.parse(text.slice(start, end + 1)); } catch { return []; }
+  if (!Array.isArray(rows)) return [];
+  const bars = [];
+  let prevClose = null;
+  for (const row of rows) {
+    const close = Number(row?.close);
+    if (!row?.day || !Number.isFinite(close)) continue;
+    bars.push({
+      date: row.day,
+      open: Number(row.open) || close,
+      close,
+      high: Number(row.high) || close,
+      low: Number(row.low) || close,
+      amount: null,
+      pct: prevClose ? round2((close - prevClose) / prevClose * 100) : null,
+    });
+    prevClose = close;
+  }
+  return bars;
+}
+
+async function fillIndicesFromTencent(indices) {
+  const symbols = indices.map((x) => String(x.symbol || '').toLowerCase());
+  const parseNum = (v) => {
+    const n = Number(v);
+    return v !== '' && v != null && Number.isFinite(n) ? n : null;
+  };
+  const quotePromise = (async () => {
+    const url = `https://qt.gtimg.cn/q=${symbols.map((s) => 's_' + s).join(',')}`;
+    const res = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' }, signal: AbortSignal.timeout(9000) });
+    if (!res.ok) throw new Error(`Tencent HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    let text;
+    try { text = new TextDecoder('gbk').decode(buf); } catch { text = buf.toString('utf8'); }
+    const map = new Map();
+    for (const m of text.matchAll(/v_s_(\w+)="([^"]*)"/g)) {
+      const p = m[2].split('~');
+      const price = parseNum(p[3]);
+      if (price == null) continue;
+      map.set(m[1].toLowerCase(), {
+        name: cleanName(p[1]) || null,
+        price,
+        change: parseNum(p[4]),
+        pct: parseNum(p[5]),
+        amount: parseNum(p[7]) == null ? null : parseNum(p[7]) * 10000,
+      });
+    }
+    return map;
+  })();
+  const results = await Promise.allSettled([
+    quotePromise,
+    ...symbols.map((sym) => fetchJson(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,90,qfq`, {
+      headers: { Referer: 'https://gu.qq.com/' }, timeout: 9000,
+    })),
+  ]);
+  const quotes = results[0].status === 'fulfilled' ? results[0].value : new Map();
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i];
+    const q = quotes.get(symbols[i]);
+    if (q && idx.price == null) {
+      idx.price = q.price;
+      if (q.pct != null) idx.pct = round2(q.pct);
+      if (q.change != null) idx.change = round2(q.change);
+      if (q.amount != null) idx.amount = q.amount;
+      if (q.name) idx.name = q.name;
+    }
+    let bars = [];
+    const kr = results[i + 1];
+    if (kr.status === 'fulfilled') {
+      const d = kr.value?.data?.[symbols[i]];
+      bars = parseTencentKline(d?.day || d?.qfqday);
+    }
+    if (bars.length < 2) {
+      try { bars = await fetchSinaIndexKline(symbols[i]); } catch {}
+    }
+    if (!idx.bars?.length && bars.length) {
+      idx.bars = bars.slice(-16);
+      idx.dates = bars.map((b) => b.date);
+      idx.spark = bars.slice(-16).map((b) => b.close);
+      idx.klineOk = true;
+    }
+    if (idx.price == null && idx.bars?.length) idx.price = idx.bars[idx.bars.length - 1].close;
+    if (idx.pct == null && idx.bars?.length > 1) {
+      const last = idx.bars[idx.bars.length - 1];
+      const prev = idx.bars[idx.bars.length - 2];
+      if (prev.close) idx.pct = round2((last.close - prev.close) / prev.close * 100);
+    }
+  }
+}
+
 async function loadIndices() {
   const secids = INDEX_DEFS.map((x) => x.secid).join(',');
   const realtimeUrl = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f2,f3,f4,f6,f12,f14&secids=${encodeURIComponent(secids)}`;
@@ -813,6 +940,9 @@ async function loadIndices() {
       klineOk: bars.length > 0,
     };
   });
+  if (indices.some((x) => x.price == null || !x.klineOk)) {
+    try { await fillIndicesFromTencent(indices); } catch {}
+  }
   const allDates = [...new Set(indices.flatMap((x) => x.dates))].sort();
   const calendarDates = [...new Set(indices.flatMap((x) => x.dates.map(keyFromIso)).filter(Boolean))].sort();
   return { indices, calendarDates, allDates };

@@ -576,11 +576,13 @@ export function computeModel(data, weightsInput) {
       ranks: {}, pcts: {}, metas: {}, score: null, rank: null, best: null, avg: null, sd: null, consensus: null,
       concepts: [], tenDayRank: r.rank || null, pct5d: r.pct5d ?? null, pct10d: r.pct10d ?? null,
       pct20d: r.pct20d ?? null, spark: r.spark || [], listingDaysSeen: r.listingDaysSeen ?? null,
+      rawPct10d: r.rawPct10d ?? null, adjustedForIpo: Boolean(r.adjustedForIpo), effectiveDays: r.effectiveDays ?? null,
     };
     if (!allByCode.has(r.code)) allByCode.set(r.code, stub);
     else Object.assign(allByCode.get(r.code), {
       tenDayRank: stub.tenDayRank, pct5d: stub.pct5d, pct10d: stub.pct10d, pct20d: stub.pct20d, spark: stub.spark,
-      listingDaysSeen: stub.listingDaysSeen,
+      listingDaysSeen: stub.listingDaysSeen, rawPct10d: stub.rawPct10d, adjustedForIpo: stub.adjustedForIpo,
+      effectiveDays: stub.effectiveDays,
     });
   }
   for (const r of tenDay?.cohesion?.leaders || []) {

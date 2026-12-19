@@ -1304,9 +1304,12 @@ async function fetchListingAge(symbol, latestTradeDate) {
     }
   }
   if (!bars?.length) throw lastErr || new Error('日K为空，无法判断上市天数');
+  const closes = bars.map((b) => Number(b.close)).filter((v) => Number.isFinite(v));
+  if (!closes.length) throw lastErr || new Error('日K收盘价为空');
   const value = {
-    tradingDays: bars.length,
-    spark: bars.slice(-10).map((b) => Number(b.close)).filter((v) => Number.isFinite(v)),
+    tradingDays: closes.length,
+    closes,
+    spark: closes.slice(-10),
   };
   listingAgeCache.map.set(key, value);
   return value;
@@ -1325,55 +1328,103 @@ async function buildTenDayGainers(rows, windowDates, latestTradeDate) {
       pct5d: finite(r.zdf_d5),
       pct10d: finite(r.zdf_d10),
       pct20d: finite(r.zdf_d20),
+      pct60d: finite(r.zdf_d60),
+      pct52w: finite(r.zdf_w52),
       turnoverPct: finite(r.hsl),
       isST: /ST|退/.test(String(r.name || '').toUpperCase()),
     }))
     .sort((a, b) => b.pct10d - a.pct10d);
 
-  const top = [];
-  const excludedNew = [];
+  const sameNum = (a, b) => a != null && b != null && Math.abs(a - b) < 0.0001;
+  // 上市不足 20 个交易日的票，20日 / 60日 / 52周涨幅都只能从上市日起算，数值相同。
+  // 只把这些和自己排名靠前的候选送去查日K，避免对全市场 5000 多只逐一请求。
+  const suspects = new Set(candidates
+    .filter((c) => sameNum(c.pct20d, c.pct60d) || sameNum(c.pct20d, c.pct52w))
+    .map((c) => c.code));
+  const toCheck = candidates.filter((c, i) => i < 30 || suspects.has(c.code));
   const excludedUnknown = [];
-  let cursor = 0;
-  while (top.length < 10 && cursor < candidates.length && cursor < 60) {
-    const batch = candidates.slice(cursor, cursor + 15);
-    cursor += batch.length;
-    const checked = await mapLimit(batch, 3, async (c) => {
-      try { return { c, ...(await fetchListingAge(c.symbol, latestTradeDate)) }; }
-      catch (err) { return { c, error: err?.message || String(err) }; }
-    });
-    for (const r of checked) {
-      if (!r.ok) {
-        excludedUnknown.push({ error: r.error?.message || '日K获取失败' });
-        continue;
-      }
-      const { c, tradingDays, spark, error } = r.value;
-      if (error) {
-        excludedUnknown.push({ code: c.code, error });
-        continue;
-      }
-      if (tradingDays < 6) {
-        excludedNew.push({ code: c.code, name: c.name, pct10d: c.pct10d, tradingDays });
-        continue;
-      }
-      top.push({
-        ...c,
-        rank: top.length + 1,
-        listingDaysSeen: tradingDays < 30 ? tradingDays : null,
-        spark,
-      });
-      if (top.length >= 10) break;
+  const checked = await mapLimit(toCheck, 3, async (c) => {
+    try { return { c, ...(await fetchListingAge(c.symbol, latestTradeDate)) }; }
+    catch (err) { return { c, error: err?.message || String(err) }; }
+  });
+  const checkedByCode = new Map();
+  for (const r of checked) {
+    if (!r.ok) {
+      excludedUnknown.push({ error: r.error?.message || '日K获取失败' });
+      continue;
     }
+    if (r.value.error) {
+      excludedUnknown.push({ code: r.value.c.code, error: r.value.error });
+      continue;
+    }
+    checkedByCode.set(r.value.c.code, r.value);
   }
+
+  const excludedShort = [];
+  const adjustedShort = [];
+  const scored = [];
+  for (const c of candidates) {
+    const rec = checkedByCode.get(c.code);
+    if (!rec) {
+      // 没送检的票：不在原始涨幅前列，也不是短历史嫌疑票，原始 zdf_d10 可直接使用。
+      scored.push({ ...c, rawPct10d: c.pct10d, adjustedForIpo: false, effectiveDays: 10 });
+      continue;
+    }
+    const days = rec.tradingDays;
+    if (days < 7) {
+      excludedShort.push({ code: c.code, name: c.name, rawPct10d: c.pct10d, tradingDays: days });
+      continue;
+    }
+    if (days < 15) {
+      // 10日窗口会碰到上市最初5个交易日：以第5个交易日收盘价为基准，删去此前涨幅后重算。
+      const base = rec.closes[4];
+      const last = rec.closes[rec.closes.length - 1];
+      if (!(base > 0) || !Number.isFinite(last)) {
+        excludedUnknown.push({ code: c.code, error: '上市后基准收盘价为空' });
+        continue;
+      }
+      const adjusted = round2((last / base - 1) * 100);
+      const item = {
+        ...c,
+        pct10d: adjusted,
+        rawPct10d: c.pct10d,
+        adjustedForIpo: true,
+        effectiveDays: days - 5,
+        listingDaysSeen: days,
+        spark: rec.spark,
+      };
+      scored.push(item);
+      adjustedShort.push({
+        code: item.code, name: item.name, pct10d: item.pct10d, rawPct10d: item.rawPct10d,
+        effectiveDays: item.effectiveDays, listingDaysSeen: item.listingDaysSeen,
+      });
+      continue;
+    }
+    scored.push({
+      ...c,
+      rawPct10d: c.pct10d,
+      adjustedForIpo: false,
+      effectiveDays: 10,
+      listingDaysSeen: days < 30 ? days : null,
+      spark: rec.spark,
+    });
+  }
+  scored.sort((a, b) => b.pct10d - a.pct10d || b.effectiveDays - a.effectiveDays || b.pct5d - a.pct5d);
+  const top = scored.slice(0, 10).map((x, i) => ({ ...x, rank: i + 1 }));
+  adjustedShort.sort((a, b) => b.pct10d - a.pct10d);
   return {
     asOf: latestTradeDate,
     windowStart: windowDates[0] || latestTradeDate,
     windowEnd: latestTradeDate,
     windowDates,
     topGainers: top,
-    excludedNewCount: excludedNew.length,
-    excludedNew: excludedNew.slice(0, 6),
+    adjustedShortCount: adjustedShort.length,
+    adjustedShort: adjustedShort.slice(0, 12),
+    excludedShortCount: excludedShort.length,
+    excludedShort: excludedShort.slice(0, 6),
     excludedUnknownCount: excludedUnknown.length,
     excludedUnknown: excludedUnknown.slice(0, 3),
+    checkedCount: toCheck.length,
     scanned: rows.length,
     computedAt: new Date().toISOString(),
   };
@@ -1584,7 +1635,7 @@ async function buildSnapshot(prev = null) {
   let tenDay = prevTenDay
     ? { ...prevTenDay, windowDates: prevTenDay.windowDates?.length ? prevTenDay.windowDates : windowDates }
     : { asOf: latestTradeDate, windowStart: windowDates[0] || latestTradeDate, windowEnd: latestTradeDate,
-        windowDates, topGainers: [], excludedNewCount: 0, excludedNew: [], scanned: 0 };
+        windowDates, topGainers: [], adjustedShortCount: 0, adjustedShort: [], excludedShortCount: 0, excludedShort: [], scanned: 0 };
   let tencentRows = null;
   try {
     tencentRows = await fetchTencentMarketRows();
@@ -1593,9 +1644,9 @@ async function buildSnapshot(prev = null) {
     const unknownCount = fresh.excludedUnknownCount || 0;
     sourceStatus.tenDay = {
       status: fresh.topGainers.length === 10 && !unknownCount ? 'ok' : fresh.topGainers.length ? 'partial' : 'error',
-      detail: `扫描 ${fresh.scanned} 只 · 剔除上市前5日新股 ${fresh.excludedNewCount} 只${unknownCount ? ` · ${unknownCount} 只新股资格核验失败` : ''}`,
+      detail: `扫描 ${fresh.scanned} 只 · 上市初5日数据剔除并重算 ${fresh.adjustedShortCount} 只 · 有效不足2日 ${fresh.excludedShortCount} 只${unknownCount ? ` · ${unknownCount} 只日K核验失败` : ''}`,
     };
-    if (unknownCount) errors.push(`10日涨幅榜：${unknownCount} 只候选的新股资格核验失败${fresh.excludedUnknown?.[0]?.error ? `（${fresh.excludedUnknown[0].error}）` : ''}`);
+    if (unknownCount) errors.push(`10日涨幅榜：${unknownCount} 只候选的日K核验失败${fresh.excludedUnknown?.[0]?.error ? `（${fresh.excludedUnknown[0].error}）` : ''}`);
   } catch (err) {
     sourceStatus.tenDay = {
       status: tenDay.topGainers?.length ? 'stale' : 'error',

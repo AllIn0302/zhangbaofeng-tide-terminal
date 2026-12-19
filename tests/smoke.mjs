@@ -63,7 +63,11 @@ await check('GET /api/bootstrap shape & sources', async () => {
   assert.ok(snap.breadth.up > 0 && snap.breadth.down > 0);
   assert.ok(Array.isArray(snap.tenDay?.topGainers) && snap.tenDay.topGainers.length === 10, 'ten-day top gainers has 10 rows');
   assert.ok(snap.tenDay.topGainers.every((r, i, a) => i === 0 || a[i - 1].pct10d >= r.pct10d), 'ten-day gainers sorted');
-  assert.ok(snap.tenDay.topGainers.every((r) => r.listingDaysSeen == null || r.listingDaysSeen >= 6), 'first-five-day new listings excluded');
+  assert.ok(snap.tenDay.topGainers.every((r) => Number.isFinite(r.effectiveDays) && r.effectiveDays >= 2), 'gainers have a valid post-IPO window');
+  assert.ok(snap.tenDay.topGainers.every((r) => r.adjustedForIpo
+    ? r.effectiveDays === r.listingDaysSeen - 5 && r.rawPct10d != null
+    : r.effectiveDays === 10), 'first-five-day data trimmed and recalculated');
+  assert.ok(snap.tenDay.adjustedShort.every((r) => r.effectiveDays >= 2 && r.effectiveDays < 10), 'adjusted short-history rows are marked');
   assert.ok(snap.tenDay.cohesion?.leaders?.length > 0 && snap.tenDay.cohesion.totalHits > 0, 'ten-day cohesion present');
   assert.ok(snap.history.length === 10, 'ten-day sentiment trace history present');
 });

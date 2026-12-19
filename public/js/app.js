@@ -909,7 +909,7 @@ function renderDecadeTeaser() {
       <div class="panel-title-group">
         <span class="section-kicker">TEN-DAY REVIEW · 十日复盘</span>
         <h3 class="card-title">近10日强势榜与涨停抱团</h3>
-        <p class="panel-desc">统计窗口 ${fmtDateKey(td.windowStart, { short: true })} → ${fmtDateKey(td.windowEnd, { short: true })} · 已剔除上市前5个交易日内的新股</p>
+        <p class="panel-desc">统计窗口 ${fmtDateKey(td.windowStart, { short: true })} → ${fmtDateKey(td.windowEnd, { short: true })} · 上市最初5个交易日数据已剔除</p>
       </div>
       <a class="panel-link" href="#decade">打开十日复盘 ${icon('arrowRight', 13)}</a>
     </div>
@@ -947,7 +947,7 @@ function renderDecade() {
   </div>`;
   const facts = [
     fact('统计窗口', `${fmtDateKey(td.windowStart, { short: true })} → ${fmtDateKey(td.windowEnd, { short: true })}`, `${windowDates.length || 10} 个交易日`),
-    fact('全市场扫描', `${Number(td.scanned || 0).toLocaleString('zh-CN')}<small>只</small>`, `剔除上市前5日新股 ${td.excludedNewCount || 0} 只`),
+    fact('全市场扫描', `${Number(td.scanned || 0).toLocaleString('zh-CN')}<small>只</small>`, `上市初5日重算 ${td.adjustedShortCount || 0} 只 · 有效不足2日 ${td.excludedShortCount || 0} 只`),
     fact('10日榜首', `${esc(top1?.name || '—')}`, top1 ? `<span class="${pctClass(top1.pct10d)}">${fmtPct(top1.pct10d)}</span>` : ''),
     fact('抱团集中度', `${coh?.concentration == null ? '—' : Number(coh.concentration).toFixed(1) + '%'}`, `前10只占涨停样本 ${coh?.top10Hits ?? '—'}/${coh?.totalHits ?? '—'} 次`),
     fact('全市场涨跌', `${s.breadthUp ?? '—'} <span class="up">涨</span> / ${s.breadthDown ?? '—'} <span class="down">跌</span>`, `上涨占比 ${s.breadthUpRatio == null ? '—' : s.breadthUpRatio.toFixed(1) + '%'} · 平盘 ${s.breadthFlat ?? '—'}`),
@@ -956,17 +956,22 @@ function renderDecade() {
 
   const gainerRows = top.length ? top.map((r) => {
     const listing = r.listingDaysSeen ? `<span class="badge blue sm">上市第 ${r.listingDaysSeen} 日</span>` : '';
+    const trimmed = r.adjustedForIpo ? `<span class="badge gold sm">剔初5日 · 有效 ${r.effectiveDays} 日</span>` : '';
     const st = r.isST ? '<span class="badge amber sm">ST</span>' : '';
     return `<button type="button" class="decade-row gainer-row" data-action="open-stock" data-code="${esc(r.code)}">
       <span class="decade-rank">${String(r.rank).padStart(2, '0')}</span>
       <span class="decade-main">
-        <span class="decade-name-line"><b>${esc(r.name)}</b><small>${esc(r.code)}</small>${listing}${st}</span>
+        <span class="decade-name-line"><b>${esc(r.name)}</b><small>${esc(r.code)}</small>${listing}${trimmed}${st}</span>
         <span class="decade-sub">现价 ${fmtPrice(r.price)} · 今日 <span class="${pctClass(r.pct)}">${fmtPct(r.pct)}</span> · 5日 ${fmtPct(r.pct5d)} · 20日 ${fmtPct(r.pct20d)}</span>
       </span>
       <span class="decade-spark">${sparkline(r.spark, pctClass(r.pct10d))}</span>
       <span class="decade-metric"><b class="${pctClass(r.pct10d)}">${fmtPct(r.pct10d)}</b><small>10日涨幅</small></span>
     </button>`;
   }).join('') : '<div class="empty-state"><h4>10日涨幅榜暂缺</h4><p>全市场快照获取失败，稍后刷新。</p></div>';
+  const correctionExamples = (td.adjustedShort || []).slice(0, 3);
+  const correctionNote = correctionExamples.length
+    ? `<div class="decade-correction">上市最初5个交易日数据已剔除并重算：${correctionExamples.map((r) => `<b>${esc(r.name)}</b> ${fmtPct(r.rawPct10d)} → ${fmtPct(r.pct10d)}（有效 ${r.effectiveDays} 日）`).join(' · ')}</div>`
+    : '';
 
   const cohesionRows = (coh?.leaders || []).length ? coh.leaders.map((r) => {
     const dots = windowDates.map((d) => `<i class="${(r.limitDates || []).includes(d) ? 'on' : ''}"></i>`).join('');
@@ -1017,11 +1022,12 @@ function renderDecade() {
           <div class="panel-title-group">
             <span class="section-kicker">TEN-DAY GAINERS · 十日涨幅</span>
             <h3 class="card-title">近10日涨幅 TOP 10</h3>
-            <p class="panel-desc">按腾讯全市场快照的近10日涨跌幅排序，剔除上市前5个交易日内的新股与停牌股</p>
+            <p class="panel-desc">按腾讯全市场快照排序；若窗口碰到上市最初5个交易日，则剔除初5日数据、以第5日收盘为基准重算再排名</p>
           </div>
         </div>
         <div class="gainer-list">${gainerRows}</div>
-        <div class="table-foot"><span>已剔除新股 <b>${td.excludedNewCount || 0}</b> 只</span><span>来源：腾讯全市场快照 zdf_d10</span></div>
+        ${correctionNote}
+        <div class="table-foot"><span>有效不足2日 <b>${td.excludedShortCount || 0}</b> 只暂不入榜 · 停牌股已剔除</span><span>来源：腾讯全市场快照 + 日K重算</span></div>
       </section>
       <section class="card panel-card decade-section">
         <div class="panel-head">
@@ -1060,7 +1066,7 @@ function renderDecade() {
         <span class="section-kicker">READ IT · 怎么看</span>
         <h3 class="card-title">把三个数字放在一起</h3>
         <ul class="decade-notes">
-          <li><b>10日涨幅榜</b>：看全市场最强趋势在哪里，不把上市前5个交易日的新股算进来。</li>
+          <li><b>10日涨幅榜</b>：先剔除上市最初5个交易日的涨幅；会碰到这5日的票，以第5日收盘价为基准重算有效区间。有效不足2日的不入榜。</li>
           <li><b>10日涨停抱团</b>：看谁被短线资金反复选择——涨停次数越多，辨识度和筹码接力越值得跟踪；不是机构持仓数据。</li>
           <li><b>承接体检</b>：涨幅榜代表过去，溢价率 / 晋级率 / 大跌家数代表今天接得稳不稳。只有强趋势和强承接同时出现，才更接近可交易的短线环境。</li>
         </ul>
@@ -1905,7 +1911,7 @@ function renderMethod() {
         <p><b>涨跌家数</b>来自东方财富涨跌分布：按涨跌幅区间汇总为上涨 / 下跌 / 平盘家数，<b>上涨占比</b> = 上涨家数 ÷ 全市场样本家数；<b>大涨</b>、<b>大跌</b>分别指涨幅 ≥7%、跌幅 ≤−7% 的家数。该分布同时用于情绪温度中的「个股涨跌」因子，分数就是上涨占比。</p>
         <p><b>两市成交额</b> = 上证指数成交额 + 深证成指成交额，属于沪深两市口径；较上日变化用两者最近两个交易日的成交额合计计算。成交额和涨跌分布只描述市场宽度，不作为买卖信号。</p>
         <h3>近10日涨幅榜与10日涨停抱团</h3>
-        <p><b>近10日涨幅榜</b>取腾讯全市场快照的 <code>zdf_d10</code> 字段（近10个交易日涨跌幅），按数值降序取前 10。剔除两类标的：处于上市前 5 个交易日内的新股（用腾讯前复权日K返回的交易日数少于 6 根判断），以及当前停牌股票。榜单只使用公开行情，不代表推荐。</p>
+        <p><b>近10日涨幅榜</b>先取腾讯全市场快照的 <code>zdf_d10</code> 字段作初筛，再检查可能受上市初期影响的新股（20日 / 60日 / 52周涨幅相同的短历史嫌疑票，用日K实际根数确认）。如果10日窗口会碰到该股上市最初 5 个交易日，就剔除这些天的涨幅，以第 5 个交易日收盘价为基准重算（有效交易日 = 上市交易日数 − 5），再统一排序。剔除初5日后有效不足 2 日的暂不入榜；有效不足 10 日的会在行内标注有效天数。当前停牌股剔除。榜单只使用公开行情，不代表推荐。</p>
         <p><b>10日涨停抱团</b>以近10个交易日每日涨停池为样本：同一只股票登上涨停池的天数越多，说明短线资金反复聚焦的持续性越强。展示的「涨停天数」「最高连板」「今日几板」均来自涨停池；「10日涨停样本」是窗口内全部涨停出现次数（同一天同一只只算一次）；<b>抱团集中度</b> = 前10只标的涨停天数之和 ÷ 全部涨停样本次数。它是短线资金关注度的代理指标，不是机构持仓或龙虎榜数据。</p>
         <p><b>10日涨停行业集中度</b>对涨停池的申万行业字段按出现次数汇总；一只股票一天在涨停池计一次，「只」是去重后的股票数。行业归类以东方财富涨停池接口返回的字段为准。</p>
         <h3>主线题材匹配</h3>
@@ -2022,7 +2028,11 @@ function drawerMetricsHtml(s) {
 function drawerDecadeHtml(s) {
   if (s.pct10d == null && !s.cohesionRank && !s.limitDays10) return '';
   const tiles = [];
-  if (s.pct10d != null) tiles.push(metricTile('10日涨幅', fmtPct(s.pct10d), s.tenDayRank ? `全市场第 ${s.tenDayRank} 名` : ''));
+  if (s.pct10d != null) tiles.push(metricTile(
+    s.adjustedForIpo ? '10日涨幅（剔初5日）' : '10日涨幅',
+    fmtPct(s.pct10d),
+    s.adjustedForIpo ? `有效 ${s.effectiveDays} 日 · 原值 ${fmtPct(s.rawPct10d)}` : (s.tenDayRank ? `全市场第 ${s.tenDayRank} 名` : ''),
+  ));
   if (s.pct5d != null) tiles.push(metricTile('5日涨幅', fmtPct(s.pct5d)));
   if (s.pct20d != null) tiles.push(metricTile('20日涨幅', fmtPct(s.pct20d)));
   if (s.cohesionRank) tiles.push(metricTile('10日涨停', `${s.limitDays10 || 0} 天`, `10日抱团第 ${s.cohesionRank} 名 · 最高 ${s.maxLbc10 || 0} 板`));

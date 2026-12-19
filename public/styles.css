@@ -477,16 +477,6 @@ th.r .th-sort, th.r { justify-content: flex-end; }
 .index-pct.up { background: var(--red-soft); }
 .index-pct.down { background: var(--green-soft); }
 .index-pct.flat { background: var(--card-soft); }
-.breadth { margin-top: 9px; padding-top: 10px; border-top: 1px solid var(--line); }
-.breadth-label { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 10px; }
-.breadth-label b { color: var(--ink-soft); font-family: var(--font-num); font-weight: 500; }
-.breadth-bar { display: flex; height: 5px; margin-top: 7px; overflow: hidden; border-radius: 99px; background: var(--card-soft); gap: 2px; }
-.breadth-bar .br { display: block; height: 100%; border-radius: 99px; }
-.breadth-bar .br.up { background: var(--red); }
-.breadth-bar .br.down { background: var(--green); }
-.breadth-bar .br.flat { background: var(--muted-2); opacity: .38; }
-.breadth-note { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; color: var(--muted); font-size: 9.5px; }
-
 .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 14px; }
 .kpi-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .kpi-card { position: relative; overflow: hidden; min-width: 0; min-height: 100px; padding: 13px 14px 12px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-card); }
@@ -917,7 +907,6 @@ th.r .th-sort, th.r { justify-content: flex-end; }
   .index-spark { width: 100%; height: 30px; }
   .index-price { margin-top: 1px; }
   .index-pct { justify-self: start; min-width: 0; padding: 2px 7px; }
-  .breadth { margin-top: 12px; }
   .overview-row, .overview-row.lower { grid-template-columns: 1fr; }
   .podium-grid { grid-template-columns: 1fr; }
   .podium-card { min-height: 104px; align-items: center; }
@@ -1237,9 +1226,6 @@ th.r .th-sort, th.r { justify-content: flex-end; }
 .sector-trend { color: var(--muted); font-size: 9.5px; text-align: right; white-space: nowrap; }
 .sector-trend.heat { color: var(--red); }
 .sector-trend.cool { color: var(--green); }
-.decade-notes { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 0; padding-left: 17px; color: var(--ink-soft); font-size: 11px; line-height: 1.68; }
-.decade-notes li::marker { color: var(--red); }
-.decade-notes b { color: var(--ink); }
 .decade-correction { padding-top: 9px; color: var(--muted); font-size: 10px; line-height: 1.65; }
 .decade-correction b { color: var(--ink-soft); font-weight: 600; }
 .decade-tone-extra { margin-top: 8px; }

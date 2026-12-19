@@ -1,6 +1,6 @@
 {
   "name": "tide-terminal",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Zhang Baofeng · A 股短线情绪终端：涨停梯队、四源人气热榜与共振雷达的本地一体化看板",

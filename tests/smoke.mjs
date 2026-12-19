@@ -169,9 +169,11 @@ try {
     assert.equal(await page.locator('.res-row').count(), Math.min(6, model.doubleEngine.length));
     assert.ok((await page.locator('.gauge-value').textContent()).length > 0);
     assert.equal(await page.locator('.error-box').count(), 0);
-    assert.ok((await page.locator('.market-breadth').innerText()).includes(String(snap.breadth.up)));
+    assert.ok((await page.locator('.kpi-grid').innerText()).includes(String(snap.breadth.up)));
+    assert.equal(await page.locator('.index-card .breadth, .index-card .market-breadth').count(), 0, 'index card no longer repeats market breadth');
     assert.equal(await page.locator('.decade-teaser').count(), 1);
     assert.equal(await page.locator('.cycle-strip').count(), 1);
+    assert.equal(await page.locator('.history-card').count(), 1);
     assert.equal(await page.locator('[data-action="toggle-alerts"]').count(), 1);
   });
 
@@ -194,7 +196,8 @@ try {
     assert.equal(await page.locator('.decade-tone .summary-cell').count(), 12);
     assert.equal(await page.locator('.style-row').count(), 4);
     assert.equal(await page.locator('.liq-summary').count(), 1);
-    assert.equal(await page.locator('.cycle-strip').count(), 1);
+    assert.equal(await page.locator('.cycle-strip').count(), 0, 'cycle strip is shown once on overview, not duplicated on decade');
+    assert.equal(await page.locator('.history-card').count(), 0, 'ten-day trace stays on overview only');
     assert.ok((await page.locator('.sector-stats').first().innerText()).includes('3日'));
     assert.ok((await page.locator('.sector-trend').count()) > 0);
     await page.locator('.gainer-row').first().click();

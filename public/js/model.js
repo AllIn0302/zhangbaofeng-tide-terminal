@@ -17,15 +17,6 @@ export const WEIGHT_PRESETS = [
   { id: 'even', label: '全网均衡', desc: '让四张榜更平均地发声 · 25 / 30 / 30 / 15', weights: { ths_h1: 25, ths_24h: 30, em: 30, xq: 15 } },
 ];
 
-const WEIGHTED_FACTORS = [
-  ['封板质量', 0.20],
-  ['接力溢价', 0.20],
-  ['晋级动能', 0.15],
-  ['连板高度', 0.15],
-  ['人气共振', 0.15],
-  ['涨跌停强弱', 0.15],
-];
-
 export function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -745,4 +736,4 @@ export function themeSignal(theme) {
   return { label: '概念共振', cls: 'neutral' };
 }
 
-export const MODEL_VERSION = '1.3.0';
+export const MODEL_VERSION = '1.4.0';

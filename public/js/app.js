@@ -600,7 +600,6 @@ function renderOverview() {
   const prev = M.previous;
   const meta = M.meta;
   const indices = M.indices || [];
-  const b = M.breadth;
   const factors = sent.factors.map((f) => `
     <div class="factor" data-factor="${esc(f.id)}">
       <div class="factor-head"><span>${esc(f.label)}</span><b>${esc(f.value)}</b></div>
@@ -618,23 +617,6 @@ function renderOverview() {
       <div class="index-pct ${cls} num">${fmtPct(idx.pct)}</div>
     </div>`;
   }).join('');
-
-  const breadthTotal = s.ztCount + s.dtCount;
-  const upWidth = breadthTotal ? (s.ztCount / breadthTotal) * 100 : 50;
-  const downWidth = breadthTotal ? (s.dtCount / breadthTotal) * 100 : 50;
-  const breadthBar = breadthTotal
-    ? `<i class="br up" style="width:${upWidth}%"></i><i class="br down" style="width:${downWidth}%"></i>`
-    : '<i class="br up" style="width:50%;opacity:.3"></i><i class="br down" style="width:50%;opacity:.3"></i>';
-  const marketBreadthBlock = b ? `
-      <div class="breadth market-breadth">
-        <div class="breadth-label"><span>全市场涨跌家数</span><b><span class="up">${b.up}</span> 涨 / <span class="down">${b.down}</span> 跌</b></div>
-        <div class="breadth-bar">
-          <i class="br up" style="width:${b.up / b.total * 100}%"></i>
-          <i class="br flat" style="width:${b.flat / b.total * 100}%"></i>
-          <i class="br down" style="width:${b.down / b.total * 100}%"></i>
-        </div>
-        <div class="breadth-note"><span>平盘 ${b.flat} · 上涨占比 ${b.upRatio.toFixed(1)}%</span><span>大涨≥7% ${b.bigUp} · 大跌≤−7% ${b.bigDown}</span></div>
-      </div>` : '';
 
   const hero = `
     <article class="hero-card">
@@ -663,12 +645,6 @@ function renderOverview() {
         <span class="asof">${fmtDateKey(meta.latestTradeDate, { short: true })} 收盘</span>
       </div>
       <div class="index-list">${indexRows || '<div class="empty-state"><p>指数数据暂不可用</p></div>'}</div>
-      <div class="breadth">
-        <div class="breadth-label"><span>涨跌停强弱</span><b>${s.ztCount} 涨停 / ${s.dtCount} 跌停</b></div>
-        <div class="breadth-bar">${breadthBar}</div>
-        <div class="breadth-note"><span>涨停占比 ${breadthTotal ? ((s.ztCount / breadthTotal) * 100).toFixed(1) + '%' : '—'}</span><span>红涨绿跌 · A 股口径</span></div>
-      </div>
-      ${marketBreadthBlock}
     </aside>
   `;
 
@@ -676,7 +652,7 @@ function renderOverview() {
     <section class="kpi-grid" aria-label="核心指标">
       ${kpiCard({
         label: '涨停 / 跌停', valueHtml: `<span class="up">${s.ztCount}</span><span class="dim">/</span><span class="down">${s.dtCount}</span>`,
-        sub: `炸板 <b>${s.zbCount}</b> 只 · 封板率 <b>${s.sealRate == null ? '—' : s.sealRate.toFixed(1) + '%'}</b>`,
+        sub: `炸板 <b>${s.zbCount}</b> 只`,
         accent: 'var(--red)', iconName: 'activity',
       })}
       ${kpiCard({
@@ -1066,7 +1042,6 @@ function renderDecade() {
       </div>
       <div class="decade-facts">${facts}</div>
     </section>
-    ${renderCycleStrip()}
     <div class="overview-row lower decade-main-row">
       <section class="card panel-card decade-section">
         <div class="panel-head">
@@ -1137,29 +1112,16 @@ function renderDecade() {
         <div class="table-foot"><span>涨跌幅为板块内个股东简单平均，非指数加权</span></div>` : '<div class="empty-state"><p>风格轮动暂不可用。</p></div>'}
       </section>
     </div>
-    <div class="overview-row lower">
-      <section class="card panel-card decade-section">
-        <div class="panel-head">
-          <div class="panel-title-group">
-            <span class="section-kicker">CLUSTER MAP · 抱团方向</span>
-            <h3 class="card-title">3 / 5 / 10日 行业涨停持续性</h3>
-            <p class="panel-desc">按涨停池行业字段统计近 3 / 5 / 10 个交易日涨停出现次数，并对比最近3日与前3日判断升温或降温</p>
-          </div>
+    <section class="card panel-card decade-section">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="section-kicker">CLUSTER MAP · 抱团方向</span>
+          <h3 class="card-title">3 / 5 / 10日 行业涨停持续性</h3>
+          <p class="panel-desc">按涨停池行业字段统计近 3 / 5 / 10 个交易日涨停出现次数，并对比最近3日与前3日判断升温或降温</p>
         </div>
-        <div class="sector-list">${sectorRows}</div>
-      </section>
-      <section class="card panel-card decade-section">
-        <span class="section-kicker">READ IT · 怎么看</span>
-        <h3 class="card-title">把三个数字放在一起</h3>
-        <ul class="decade-notes">
-          <li><b>10日涨幅榜</b>：先剔除上市最初5个交易日的涨幅；会碰到这5日的票，以第5日收盘价为基准重算有效区间。有效不足2日的不入榜。</li>
-          <li><b>10日涨停抱团</b>：看谁被短线资金反复选择——涨停次数越多，辨识度和筹码接力越值得跟踪；不是机构持仓数据。</li>
-          <li><b>承接体检</b>：涨幅榜代表过去，溢价率 / 晋级率 / 大跌家数代表今天接得稳不稳。只有强趋势和强承接同时出现，才更接近可交易的短线环境。</li>
-        </ul>
-        <div class="table-foot"><span>口径与数据源见「数据与方法」</span></div>
-      </section>
-    </div>
-    ${renderHistoryBlock(M.history)}
+      </div>
+      <div class="sector-list">${sectorRows}</div>
+    </section>
   `;
 }
 

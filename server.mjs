@@ -1592,13 +1592,8 @@ function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
 /* ----------------------------- 汇总快照 ----------------------------- */
 
 let snapshot = null;
-let snapshotLoadedAt = 0;
 let lastAttemptAt = 0;
 let pendingRefresh = null;
-
-function sourceEntry(id, name, status, detail = '') {
-  return { id, name, status, detail };
-}
 
 function withSource(base, status, detail = '') {
   return { ...base, status, detail };
@@ -1804,7 +1799,7 @@ async function buildSnapshot(prev = null) {
 
   const monthDay = `${latestTradeDate.slice(4, 6)}-${latestTradeDate.slice(6, 8)}`;
   const meta = {
-    version: '1.3.0',
+    version: '1.4.0',
     generatedAt: startedAt.toISOString(),
     latestTradeDate,
     prevTradeDate,
@@ -1838,7 +1833,6 @@ async function loadInitialSnapshot() {
     const parsed = JSON.parse(raw);
     if (parsed && parsed.meta && Array.isArray(parsed.zt)) {
       snapshot = parsed;
-      snapshotLoadedAt = Date.now();
       lastAttemptAt = Date.parse(parsed.meta.generatedAt) || 0;
       return true;
     }
@@ -2041,7 +2035,7 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, {
         ok: true,
         service: 'tide-terminal',
-        version: '1.3.0',
+        version: '1.4.0',
         generatedAt: snapshot?.meta?.generatedAt || null,
         latestTradeDate: snapshot?.meta?.latestTradeDate || null,
         snapshotAgeSeconds: snapshot ? Math.round((Date.now() - Date.parse(snapshot.meta.generatedAt)) / 1000) : null,
@@ -2117,8 +2111,7 @@ async function main() {
   });
   // 保持快照预热：本地/隧道场景下没有访客时也在后台刷新。
   // Render 等按流量计费的云主机不能空转抓取，云端由页面请求按需刷新，省出站流量。
-  const cloudHosted = Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL);
-  if (!cloudHosted && process.env.TIDE_NO_WARM !== '1') {
+  if (!IS_CLOUD && process.env.TIDE_NO_WARM !== '1') {
     const keepWarm = setInterval(() => {
       if (pendingRefresh || !snapshot) return;
       if (Date.now() - lastAttemptAt < 15000) return;

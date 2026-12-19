@@ -246,6 +246,43 @@ function sentimentFor(stats, previous, hotStocks, nLists) {
   return { score, label, tone, factors, narrative };
 }
 
+function percentileRank(value, values) {
+  const list = values.filter((v) => v != null && Number.isFinite(Number(v))).map(Number);
+  if (value == null || !Number.isFinite(Number(value)) || !list.length) return null;
+  return Math.round(list.filter((v) => v <= Number(value)).length / list.length * 100);
+}
+
+function buildCycle(stats, history) {
+  const H = (history || []).filter((h) => h && Number.isFinite(Number(h.ztCount))).slice(-10);
+  if (H.length < 3) return null;
+  const prev = H[H.length - 2];
+  const ztPct = percentileRank(stats.ztCount, H.map((h) => h.ztCount));
+  const sealPct = percentileRank(stats.sealRate, H.map((h) => h.sealRate));
+  const heightPct = percentileRank(stats.maxLbc, H.map((h) => h.maxLbc));
+  const prevSeal = Number.isFinite(Number(prev.sealRate)) ? Number(prev.sealRate) : null;
+  const prevZt = Number.isFinite(Number(prev.ztCount)) ? Number(prev.ztCount) : null;
+  const prevDt = Number.isFinite(Number(prev.dtCount)) ? Number(prev.dtCount) : null;
+  const ztChange = prevZt == null ? null : stats.ztCount - prevZt;
+  const sealChange = stats.sealRate != null && prevSeal != null ? Math.round((stats.sealRate - prevSeal) * 10) / 10 : null;
+  const dtChange = prevDt == null ? null : stats.dtCount - prevDt;
+  let key = 'range';
+  let label = '震荡';
+  if (ztPct != null && ztPct <= 20 && (stats.sealRate ?? 0) < 55) { key = 'ice'; label = '冰点'; }
+  else if (ztPct != null && ztPct >= 80 && (stats.sealRate ?? 0) >= 70 && stats.maxLbc >= 5) { key = 'peak'; label = '高潮'; }
+  else if (ztChange != null && ztChange < 0 && ((dtChange != null && dtChange > 0) || (sealChange != null && sealChange < 0))) { key = 'retreat'; label = '退潮'; }
+  else if (ztChange > 0 && sealChange != null && sealChange >= 0) {
+    if (ztPct != null && ztPct >= 60 && stats.maxLbc >= 4) { key = 'ferment'; label = '发酵'; }
+    else { key = 'repair'; label = '修复'; }
+  } else if (ztChange != null && ztChange >= 0 && sealChange != null && sealChange < 0) { key = 'diverge'; label = '分歧'; }
+  const bits = [];
+  if (prevZt != null && prevZt !== stats.ztCount) bits.push(`涨停 ${prevZt}→${stats.ztCount}`);
+  if (sealChange) bits.push(`封板率 ${sealChange > 0 ? '+' : ''}${sealChange.toFixed(1)}pt`);
+  if (prevDt != null && dtChange) bits.push(`跌停 ${prevDt}→${stats.dtCount}`);
+  if (!bits.length) bits.push('涨停家数与封板率较昨日基本持平');
+  const description = `${bits.join('，')}。涨停家数处于近10日 ${ztPct ?? '—'}% 分位，封板率 ${sealPct ?? '—'}% 分位，最高 ${stats.maxLbc} 板。`;
+  return { key, label, description, ztPct, sealPct, heightPct, ztChange, sealChange, dtChange };
+}
+
 function computeThemes(data, hotStocks) {
   const zt = data.zt || [];
   const plates = data.plates || [];
@@ -653,6 +690,7 @@ export function computeModel(data, weightsInput) {
   const doubleEngine = hotStocks.filter((s) => s.limitUp && s.appear >= threshold).sort((a, b) => b.raw - a.raw);
   const previous = data?.previousPerformance || null;
   const sentiment = sentimentFor(stats, previous, hotStocks, nLists);
+  const cycle = buildCycle(stats, data?.history || []);
   const themes = computeThemes(data, hotStocks);
   const themeStats = {
     total: themes.length,
@@ -678,6 +716,7 @@ export function computeModel(data, weightsInput) {
     themes,
     themeStats,
     sentiment,
+    cycle,
     previous,
     history: data?.history || [],
     indices: data?.indices || [],
@@ -706,4 +745,4 @@ export function themeSignal(theme) {
   return { label: '概念共振', cls: 'neutral' };
 }
 
-export const MODEL_VERSION = '1.2.0';
+export const MODEL_VERSION = '1.3.0';

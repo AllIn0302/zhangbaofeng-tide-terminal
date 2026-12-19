@@ -37,6 +37,7 @@ const LS = {
   weights: 'tide.weights.v1',
   watch: 'tide.watchlist.v1',
   auto: 'tide.auto.v1',
+  alerts: 'tide.alerts.v1',
 };
 
 function readStored(key) {
@@ -109,6 +110,8 @@ const state = {
   watchlist: loadStoredWatchlist(),
   watchQuotes: new Map(),
   auto: readStored(LS.auto) !== '0',
+  alerts: readStored(LS.alerts) !== '0',
+  lastDelta: null,
   loading: false,
   nextRefreshAt: 0,
   modal: null,
@@ -408,6 +411,9 @@ function renderSidebar() {
       <button type="button" class="side-weight-btn" data-action="open-weights">
         ${icon('sliders', 15)}<span>热度权重设置</span>${isCustomWeights() ? '<i class="custom-dot" title="已使用自定义权重"></i>' : ''}
       </button>
+      <button type="button" class="side-weight-btn side-alert-btn ${state.alerts ? 'on' : ''}" data-action="toggle-alerts" aria-pressed="${state.alerts}" title="仅在页面打开时提醒自选股异动">
+        ${icon('alert', 15)}<span>自选异动提醒 · ${state.alerts ? '开' : '关'}</span><i class="alert-led"></i>
+      </button>
     </div>
     <section class="side-brief" aria-label="当日快照">
       <div class="side-brief-head"><span>今日快照</span><b>${fmtDateKey(meta.latestTradeDate)}</b></div>
@@ -567,6 +573,25 @@ function fmtTurnover(v) {
   if (n >= 1e12) return (n / 1e12).toFixed(2) + '万亿';
   if (n >= 1e8) return (n / 1e8).toFixed(0) + '亿';
   return fmtMoney(n);
+}
+
+function renderCycleStrip() {
+  const c = M.cycle;
+  if (!c) return '';
+  return `<section class="card cycle-strip cycle-${esc(c.key)}" aria-label="情绪周期阶段">
+    <div class="cycle-strip-copy">
+      <span class="section-kicker">EMOTION CYCLE · 情绪周期</span>
+      <div class="cycle-title">
+        <span class="cycle-pill ${esc(c.key)}">${esc(c.label)}</span>
+        <p>${esc(c.description)}</p>
+      </div>
+    </div>
+    <div class="cycle-percentiles">
+      <span><b>${c.ztPct ?? '—'}%</b><small>涨停家数分位</small></span>
+      <span><b>${c.sealPct ?? '—'}%</b><small>封板率分位</small></span>
+      <span><b>${c.heightPct ?? '—'}%</b><small>最高板分位</small></span>
+    </div>
+  </section>`;
 }
 
 function renderOverview() {
@@ -794,6 +819,7 @@ function renderOverview() {
 
   return `
     <div class="hero-grid">${hero}${indexCard}</div>
+    ${renderCycleStrip()}
     ${kpis}
     <div class="overview-row">${resonancePanel}${ladderPanel}</div>
     <div class="overview-row lower">${historyBlock}${themesPanel}</div>
@@ -993,8 +1019,8 @@ function renderDecade() {
     <div class="sector-row">
       <span class="sector-name">${esc(x.name)}</span>
       <span class="sector-bar"><i style="width:${Math.max(3, x.hits / maxSectorHits * 100)}%"></i></span>
-      <span class="sector-count">${x.hits} 次</span>
-      <span class="sector-stocks">${x.stocks} 只</span>
+      <span class="sector-stats">3日 ${x.hits3 ?? '—'} · 5日 ${x.hits5 ?? '—'} · 10日 ${x.hits}</span>
+      <span class="sector-trend ${x.delta3 > 0 ? 'heat' : x.delta3 < 0 ? 'cool' : ''}">${esc(x.trend || '平稳')}${x.streak > 1 ? ` · ${x.streak}天` : ''}</span>
     </div>`).join('') : '<div class="empty-state"><p>暂无涨停行业聚集数据。</p></div>';
 
   const tone = [
@@ -1040,6 +1066,7 @@ function renderDecade() {
       </div>
       <div class="decade-facts">${facts}</div>
     </section>
+    ${renderCycleStrip()}
     <div class="overview-row lower decade-main-row">
       <section class="card panel-card decade-section">
         <div class="panel-head">
@@ -1115,8 +1142,8 @@ function renderDecade() {
         <div class="panel-head">
           <div class="panel-title-group">
             <span class="section-kicker">CLUSTER MAP · 抱团方向</span>
-            <h3 class="card-title">10日涨停行业集中度</h3>
-            <p class="panel-desc">按涨停池行业字段累计近10个交易日的涨停出现次数，观察资金反复聚焦的方向</p>
+            <h3 class="card-title">3 / 5 / 10日 行业涨停持续性</h3>
+            <p class="panel-desc">按涨停池行业字段统计近 3 / 5 / 10 个交易日涨停出现次数，并对比最近3日与前3日判断升温或降温</p>
           </div>
         </div>
         <div class="sector-list">${sectorRows}</div>
@@ -1952,6 +1979,8 @@ function renderMethod() {
           <tbody>${factorRows || '<tr><td colspan="5">数据不足，暂无法计算温度。</td></tr>'}</tbody>
         </table>
         <div class="formula">温度区间：0–34 冰点 · 35–49 偏冷 · 50–64 偏暖 · 65–79 偏热 · 80–100 沸腾。它是把公开数据压缩成一个可比较的刻度，不是预测涨跌的模型。</div>
+        <h3>情绪周期阶段</h3>
+        <p>以近10个交易日为样本，给涨停家数、封板率、最高板计算分位。阶段是固定规则标签：涨停分位≤20且封板率&lt;55%为冰点；涨停分位≥80、封板率≥70%且最高板≥5为高潮；涨停减少且跌停增加或封板率回落为退潮；涨停增加且封板率回升为修复（涨停分位≥60且最高板≥4时标为发酵）；涨停未减而封板率回落为分歧；其余为震荡。它只是复盘辅助，不是预测模型。</p>
       </section>
       <section class="card method-section">
         <span class="section-kicker">HOW THE NUMBERS WORK</span>
@@ -1975,7 +2004,7 @@ function renderMethod() {
         <h3>近10日涨幅榜与10日涨停抱团</h3>
         <p><b>近10日涨幅榜</b>先取腾讯全市场快照的 <code>zdf_d10</code> 字段作初筛，再检查可能受上市初期影响的新股（20日 / 60日 / 52周涨幅相同的短历史嫌疑票，用日K实际根数确认）。如果10日窗口会碰到该股上市最初 5 个交易日，就剔除这些天的涨幅，以第 5 个交易日收盘价为基准重算（有效交易日 = 上市交易日数 − 5），再统一排序。剔除初5日后有效不足 2 日的暂不入榜；有效不足 10 日的会在行内标注有效天数。当前停牌股剔除。榜单只使用公开行情，不代表推荐。</p>
         <p><b>10日涨停抱团</b>以近10个交易日每日涨停池为样本：同一只股票登上涨停池的天数越多，说明短线资金反复聚焦的持续性越强。展示的「涨停天数」「最高连板」「今日几板」均来自涨停池；「10日涨停样本」是窗口内全部涨停出现次数（同一天同一只只算一次）；<b>抱团集中度</b> = 前10只标的涨停天数之和 ÷ 全部涨停样本次数。它是短线资金关注度的代理指标，不是机构持仓或龙虎榜数据。</p>
-        <p><b>10日涨停行业集中度</b>对涨停池的申万行业字段按出现次数汇总；一只股票一天在涨停池计一次，「只」是去重后的股票数。行业归类以东方财富涨停池接口返回的字段为准。</p>
+        <p><b>3 / 5 / 10日 行业涨停持续性</b>按涨停池行业字段统计窗口中每个交易日的涨停出现次数（同一只股票一天只算一次）；「3日」「5日」「10日」分别是近 N 个交易日的累计次数。升温 / 降温 = 最近3日累计与前3日累计的比较；「N天」是截至最新交易日连续有涨停的交易日数。行业归类以东方财富涨停池接口返回的字段为准。</p>
         <h3>资金集中度与风格轮动</h3>
         <p><b>资金集中度</b>取腾讯全市场的成交额字段，按全市场成交额降序，统计前 5 / 10 / 20 名成交额占全市场成交额的比重。它看的是资金在少数标的上的集中，不是主力资金净流入。</p>
         <p><b>风格轮动</b>按证券代码划分沪深主板、创业板、科创板、北交所：展示各板块的个股简单平均涨跌幅、上涨家数占比和成交额占比，以及当日 20cm 涨停、首板、连板数量。平均涨跌幅是等权平均，不是指数加权。</p>
@@ -1988,6 +2017,8 @@ function renderMethod() {
         <p>所有数据由本机 Node 服务向公开接口获取并汇总，页面只和本机服务通信，因此不依赖第三方跨域授权，也没有把你的数据发送到任何外部服务器。</p>
         <ul>
           <li><b>刷新</b>：交易时段服务端缓存约 15 秒，页面约 30 秒自动刷新；非交易时段缓存和自动刷新为 5 分钟。右上角「刷新」会立即重新抓取。</li>
+          <li><b>盘中变化</b>：每次刷新与上一次页面内数据比较涨停 / 炸板 / 跌停家数、上涨 / 下跌家数、封板率、情绪温度及自选股状态，在顶部显示变化条；只做相邻两次快照的比较，不把历史变化写入磁盘。</li>
+          <li><b>自选异动提醒</b>：页面打开且左侧「自选异动提醒」开启时，自选股新涨停、断板、炸板、跌停、进入 / 掉出热榜会在页内显示 toast。它不提供后台推送或系统通知；设置保存在本机浏览器。</li>
           <li><b>降级</b>：单个来源失败时优先沿用上次成功快照，并在「数据与方法」与侧栏显示状态；不会静默伪造数据。</li>
           <li><b>热榜差异</b>：四个平台的榜单长度、术语和更新时点不同；雪球热股只取前 8 只，东财人气榜没有热度值，因此综合分看的是相对位置而非绝对热度。</li>
           <li><b>历史日期</b>：交易日回看依赖东方财富历史涨停池接口；历史概念标签会按日期缓存，首次打开某天可能略慢。近10日情绪轨迹会一次获取近10个交易日的涨停池。</li>
@@ -2039,7 +2070,7 @@ function renderView() {
   else if (state.view === 'watchlist') html = renderWatchlist();
   else if (state.view === 'method') html = renderMethod();
   else html = renderOverview();
-  el.innerHTML = html;
+  el.innerHTML = `${renderRefreshDelta()}${html}`;
   updateCountdown();
 }
 
@@ -2514,6 +2545,76 @@ function symbolFromCodeClient(code) {
   return 'SZ' + code;
 }
 
+function captureRefreshBase() {
+  if (!state.data || !M) return null;
+  const codes = (rows) => new Set((rows || []).map((x) => x?.code).filter(Boolean));
+  const hot = new Set();
+  for (const list of state.data.hot?.lists || []) {
+    for (const item of list.items || []) if (item?.code) hot.add(item.code);
+  }
+  return {
+    zt: codes(state.data.zt), zb: codes(state.data.zb), dt: codes(state.data.dt), hot,
+    ztCount: M.stats.ztCount, zbCount: M.stats.zbCount, dtCount: M.stats.dtCount,
+    breadthUp: M.stats.breadthUp, breadthDown: M.stats.breadthDown,
+    sealRate: M.stats.sealRate, score: M.sentiment?.score ?? null,
+  };
+}
+
+function buildRefreshDelta(before) {
+  if (!before) return null;
+  const zt = new Set((state.data.zt || []).map((x) => x?.code).filter(Boolean));
+  const zb = new Set((state.data.zb || []).map((x) => x?.code).filter(Boolean));
+  const dt = new Set((state.data.dt || []).map((x) => x?.code).filter(Boolean));
+  const hot = new Set();
+  for (const list of state.data.hot?.lists || []) {
+    for (const item of list.items || []) if (item?.code) hot.add(item.code);
+  }
+  const parts = [];
+  const pushChange = (label, oldVal, newVal) => {
+    if (oldVal == null || newVal == null || Number(oldVal) === Number(newVal)) return;
+    parts.push(`${label} ${oldVal}→${newVal}`);
+  };
+  pushChange('涨停', before.ztCount, M.stats.ztCount);
+  pushChange('炸板', before.zbCount, M.stats.zbCount);
+  pushChange('跌停', before.dtCount, M.stats.dtCount);
+  pushChange('上涨', before.breadthUp, M.stats.breadthUp);
+  pushChange('下跌', before.breadthDown, M.stats.breadthDown);
+  if (before.sealRate != null && M.stats.sealRate != null && before.sealRate.toFixed(1) !== M.stats.sealRate.toFixed(1)) {
+    parts.push(`封板率 ${before.sealRate.toFixed(1)}→${M.stats.sealRate.toFixed(1)}%`);
+  }
+  pushChange('情绪温度', before.score, M.sentiment?.score);
+
+  const alerts = [];
+  if (state.alerts) {
+    for (const w of state.watchlist) {
+      const code = w.code;
+      const marks = [];
+      if (before.zt.has(code) && dt.has(code)) marks.push('涨停后跌停');
+      else {
+        if (!before.zt.has(code) && zt.has(code)) marks.push('新涨停');
+        else if (before.zt.has(code) && !zt.has(code)) marks.push('断板/未晋级');
+        if (before.zb.has(code) && zt.has(code)) marks.push('炸板回封');
+        else if (!before.zb.has(code) && zb.has(code)) marks.push('新炸板');
+        if (!before.dt.has(code) && dt.has(code)) marks.push('跌停');
+      }
+      if (!before.hot.has(code) && hot.has(code)) marks.push('进入热榜');
+      else if (before.hot.has(code) && !hot.has(code)) marks.push('掉出热榜');
+      if (marks.length) alerts.push(`${w.name || code}：${marks.join('、')}`);
+    }
+  }
+  if (!parts.length && !alerts.length) return null;
+  return { at: new Date().toISOString(), parts, alerts };
+}
+
+function renderRefreshDelta() {
+  const d = state.lastDelta;
+  if (!d || (!d.parts.length && !d.alerts.length)) return '';
+  return `<div class="refresh-delta" role="status">
+    ${icon('refresh', 13)}<span class="rd-time">${fmtGenerated(d.at)} 较上次刷新</span>
+    <span class="rd-items">${d.parts.map((p) => `<span class="rd-item">${esc(p)}</span>`).join('')}${d.alerts.map((p) => `<span class="rd-item alert">${esc(p)}</span>`).join('')}</span>
+  </div>`;
+}
+
 async function fetchBootstrapData(force = false) {
   const url = STATIC_MODE
     ? staticDataUrl(`bootstrap.json?ts=${Date.now()}`)
@@ -2573,6 +2674,7 @@ async function boot() {
 
 async function loadBootstrap(force = false, opts = {}) {
   if (state.loading || !M) return;
+  const before = captureRefreshBase();
   state.loading = true;
   document.body.classList.add('is-loading');
   renderTopbar();
@@ -2582,6 +2684,7 @@ async function loadBootstrap(force = false, opts = {}) {
     const data = await fetchBootstrapData(force);
     state.data = data;
     refreshModel();
+    state.lastDelta = buildRefreshDelta(before);
     await hydrateWatchQuotes();
     state.nextRefreshAt = Date.now() + refreshInterval();
     changed = true;
@@ -2596,6 +2699,8 @@ async function loadBootstrap(force = false, opts = {}) {
       const warnings = state.data.meta?.warnings || [];
       showToast(warnings.length ? `已刷新，${warnings.length} 项数据源提示` : '已刷新 · 数据已更新', warnings.length ? 'err' : 'ok');
     }
+    const alerts = state.lastDelta?.alerts || [];
+    if (alerts.length) showToast(`自选异动：${alerts.join('；')}`, 'info');
   } else {
     renderTopbar();
     showToast(`刷新失败：${error?.message || '未知错误'}`, 'err');
@@ -3191,6 +3296,12 @@ document.addEventListener('click', (e) => {
     case 'refresh': loadBootstrap(true); break;
     case 'toggle-theme': toggleTheme(); break;
     case 'toggle-auto': toggleAuto(); break;
+    case 'toggle-alerts':
+      state.alerts = !state.alerts;
+      writeStored(LS.alerts, state.alerts ? '1' : '0');
+      renderSidebar();
+      showToast(state.alerts ? '自选异动提醒已开启（页面打开时生效）' : '自选异动提醒已关闭', 'info');
+      break;
     case 'retry-boot': boot(); break;
     case 'search-open': {
       const code = el.dataset.code;

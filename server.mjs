@@ -1529,7 +1529,9 @@ function buildMarketStyle(rows, currentZt) {
 function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
   const byCode = new Map();
   const bySector = new Map();
-  for (const p of pools) {
+  const orderedPools = [...pools].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  for (let pIdx = 0; pIdx < orderedPools.length; pIdx++) {
+    const p = orderedPools[pIdx];
     for (const r of p.zt || []) {
       if (!r.code) continue;
       let item = byCode.get(r.code);
@@ -1549,9 +1551,10 @@ function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
       }
       if (r.industry) {
         let sector = bySector.get(r.industry);
-        if (!sector) { sector = { name: r.industry, hits: 0, stocks: new Set() }; bySector.set(r.industry, sector); }
+        if (!sector) { sector = { name: r.industry, hits: 0, stocks: new Set(), dayHits: Array(orderedPools.length).fill(0) }; bySector.set(r.industry, sector); }
         sector.hits++;
         sector.stocks.add(r.code);
+        sector.dayHits[pIdx]++;
       }
     }
   }
@@ -1560,8 +1563,21 @@ function buildTenDayCohesion(pools, latestDate, pct10ByCode) {
   const leaders = all.slice(0, 10).map((x, i) => ({ ...x, rank: i + 1 }));
   const totalHits = all.reduce((s, x) => s + x.limitDays, 0);
   const top10Hits = leaders.reduce((s, x) => s + x.limitDays, 0);
+  const sumRange = (arr, start, end) => arr.slice(start, end).reduce((sum, x) => sum + x, 0);
   const sectors = [...bySector.values()]
-    .map((s) => ({ name: s.name, hits: s.hits, stocks: [...s.stocks].length }))
+    .map((s) => {
+      const len = s.dayHits.length;
+      const hits3 = sumRange(s.dayHits, Math.max(0, len - 3), len);
+      const hits5 = sumRange(s.dayHits, Math.max(0, len - 5), len);
+      const prior3 = sumRange(s.dayHits, Math.max(0, len - 6), Math.max(0, len - 3));
+      let streak = 0;
+      for (let i = len - 1; i >= 0 && s.dayHits[i] > 0; i--) streak++;
+      return {
+        name: s.name, hits: s.hits, hits3, hits5, stocks: s.stocks.size, streak,
+        trend: hits3 > prior3 ? '升温' : hits3 < prior3 ? '降温' : '平稳',
+        delta3: hits3 - prior3,
+      };
+    })
     .sort((a, b) => b.hits - a.hits || b.stocks - a.stocks)
     .slice(0, 8);
   return {
@@ -1788,7 +1804,7 @@ async function buildSnapshot(prev = null) {
 
   const monthDay = `${latestTradeDate.slice(4, 6)}-${latestTradeDate.slice(6, 8)}`;
   const meta = {
-    version: '1.2.0',
+    version: '1.3.0',
     generatedAt: startedAt.toISOString(),
     latestTradeDate,
     prevTradeDate,
@@ -2025,7 +2041,7 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, {
         ok: true,
         service: 'tide-terminal',
-        version: '1.0.0',
+        version: '1.3.0',
         generatedAt: snapshot?.meta?.generatedAt || null,
         latestTradeDate: snapshot?.meta?.latestTradeDate || null,
         snapshotAgeSeconds: snapshot ? Math.round((Date.now() - Date.parse(snapshot.meta.generatedAt)) / 1000) : null,

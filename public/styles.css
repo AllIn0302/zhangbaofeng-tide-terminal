@@ -201,7 +201,7 @@ svg.ico { flex: none; display: inline-block; vertical-align: middle; }
 }
 .nav-item.active .nav-badge { color: #f5d397; background: rgba(228, 170, 91, 0.17); }
 .side-spacer { flex: 1 1 20px; min-height: 14px; }
-.side-tools { padding: 0 4px; margin-bottom: 12px; }
+.side-tools { display: flex; flex-direction: column; gap: 7px; padding: 0 4px; margin-bottom: 12px; }
 .side-weight-btn {
   width: 100%;
   display: flex;
@@ -217,6 +217,8 @@ svg.ico { flex: none; display: inline-block; vertical-align: middle; }
 }
 .side-weight-btn:hover { border-color: rgba(235, 185, 112, 0.28); color: #fff; background: rgba(255,255,255,0.045); }
 .side-weight-btn .custom-dot { margin-left: auto; width: 6px; height: 6px; border-radius: 50%; background: #f1b766; box-shadow: 0 0 8px rgba(241,183,102,.65); }
+.side-alert-btn .alert-led { margin-left: auto; width: 6px; height: 6px; border-radius: 50%; background: #5d6b7a; flex: none; }
+.side-alert-btn.on .alert-led { background: #f1b766; box-shadow: 0 0 8px rgba(241,183,102,.65); }
 .side-brief {
   margin: 0 4px 12px;
   padding: 13px 13px 12px;
@@ -1225,12 +1227,16 @@ th.r .th-sort, th.r { justify-content: flex-end; }
 .decade-tone { padding: 15px 15px 13px; margin-bottom: 14px; }
 .decade-tone .limit-summary { margin-bottom: 0; }
 .sector-list { display: flex; flex-direction: column; gap: 8px; margin-top: 5px; }
-.sector-row { display: grid; grid-template-columns: minmax(70px, 1.1fr) minmax(0, 2.7fr) 42px 38px; align-items: center; gap: 8px; font-size: 11px; }
+.sector-row { display: grid; grid-template-columns: minmax(62px, 0.9fr) minmax(36px, 1.3fr) auto 56px; align-items: center; gap: 8px; font-size: 11px; }
 .sector-name { overflow: hidden; color: var(--ink-2); font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .sector-bar { display: block; height: 6px; overflow: hidden; border-radius: 99px; background: var(--card-soft); }
 .sector-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #dca956, #d65743); }
 .sector-count, .sector-stocks { color: var(--ink-soft); font-family: var(--font-num); font-size: 10.5px; text-align: right; white-space: nowrap; }
 .sector-stocks { color: var(--muted); }
+.sector-stats { color: var(--ink-soft); font-family: var(--font-num); font-size: 10px; text-align: right; white-space: nowrap; }
+.sector-trend { color: var(--muted); font-size: 9.5px; text-align: right; white-space: nowrap; }
+.sector-trend.heat { color: var(--red); }
+.sector-trend.cool { color: var(--green); }
 .decade-notes { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 0; padding-left: 17px; color: var(--ink-soft); font-size: 11px; line-height: 1.68; }
 .decade-notes li::marker { color: var(--red); }
 .decade-notes b { color: var(--ink); }
@@ -1253,6 +1259,24 @@ th.r .th-sort, th.r { justify-content: flex-end; }
 .style-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; }
 .style-chips .chip { font-size: 10.5px; }
 .style-chips .chip b { color: var(--ink-soft); font-family: var(--font-num); font-weight: 600; }
+.cycle-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 11px 22px; margin-bottom: 14px; padding: 13px 17px; }
+.cycle-strip-copy { flex: 1 1 460px; min-width: 0; }
+.cycle-title { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 7px 9px; margin-top: 6px; }
+.cycle-title p { flex: 1 1 260px; margin: 0; color: var(--ink-soft); font-size: 11.5px; line-height: 1.68; }
+.cycle-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 50px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 99px; background: var(--card-soft); color: var(--ink-soft); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.cycle-pill.ice, .cycle-pill.retreat { border-color: transparent; background: var(--green-soft); color: var(--green-strong); }
+.cycle-pill.repair, .cycle-pill.diverge { border-color: transparent; background: var(--amber-soft); color: var(--amber-strong); }
+.cycle-pill.ferment, .cycle-pill.peak { border-color: transparent; background: var(--red-soft); color: var(--red-strong); }
+.cycle-percentiles { display: flex; align-items: stretch; gap: 19px; }
+.cycle-percentiles span { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+.cycle-percentiles b { color: var(--ink); font-family: var(--font-num); font-size: 17px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+.cycle-percentiles small { color: var(--muted); font-size: 9.5px; white-space: nowrap; }
+.refresh-delta { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 13px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--gold) 32%, var(--line)); border-radius: 12px; background: var(--amber-soft); color: var(--ink-soft); font-size: 10.5px; line-height: 1.6; }
+.refresh-delta > .ico { flex: none; margin-top: 2px; color: var(--amber-strong); }
+.rd-time { flex: none; color: var(--amber-strong); font-family: var(--font-num); white-space: nowrap; }
+.rd-items { display: flex; flex-wrap: wrap; gap: 4px 5px; min-width: 0; }
+.rd-item { padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--ink-soft); white-space: nowrap; }
+.rd-item.alert { border-color: color-mix(in srgb, var(--red) 35%, var(--line)); color: var(--red-strong); background: var(--red-soft); }
 
 @media (max-width: 900px) {
   .decade-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1274,8 +1298,11 @@ th.r .th-sort, th.r { justify-content: flex-end; }
   .decade-name-line > b { font-size: 12px; }
   .decade-sub { white-space: normal; }
   .decade-metric b { font-size: 13px; }
-  .sector-row { grid-template-columns: minmax(62px, 1fr) minmax(0, 1.6fr) 38px 32px; gap: 5px; }
+  .sector-row { grid-template-columns: minmax(52px, 0.9fr) auto 55px; gap: 5px; }
+  .sector-row .sector-bar { display: none; }
   .teaser-col-head small { display: none; }
   .decade-tone { padding: 14px 12px 11px; }
   .style-row { grid-template-columns: 58px minmax(0, 1fr) 56px 44px; gap: 6px; }
+  .cycle-strip { padding: 11px 12px; }
+  .cycle-percentiles { width: 100%; justify-content: space-between; gap: 8px; }
 }

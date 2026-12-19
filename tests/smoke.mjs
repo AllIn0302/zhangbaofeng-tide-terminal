@@ -73,6 +73,8 @@ await check('GET /api/bootstrap shape & sources', async () => {
     : r.effectiveDays === 10), 'first-five-day data trimmed and recalculated');
   assert.ok(snap.tenDay.adjustedShort.every((r) => r.effectiveDays >= 2 && r.effectiveDays < 10), 'adjusted short-history rows are marked');
   assert.ok(snap.tenDay.cohesion?.leaders?.length > 0 && snap.tenDay.cohesion.totalHits > 0, 'ten-day cohesion present');
+  assert.ok(snap.tenDay.cohesion.sectors?.length > 0, 'sector persistence present');
+  assert.ok(snap.tenDay.cohesion.sectors.every((s) => Number.isFinite(s.hits3) && Number.isFinite(s.hits5) && ['升温', '降温', '平稳'].includes(s.trend)), '3/5/10-day sector persistence fields valid');
   assert.ok(Number.isFinite(snap.tenDay.liquidity?.top10Share), 'turnover concentration present');
   assert.equal(snap.tenDay.style?.boards?.length, 4, 'style rotation boards present');
   assert.ok(Number.isFinite(snap.tenDay.style?.limit20cm), '20cm limit-up count present');
@@ -85,6 +87,8 @@ await check('pure model: sentiment / hot / resonance / themes', async () => {
   assert.equal(model.sentiment.factors.length, 7);
   assert.ok(model.sentiment.factors.some((f) => f.id === 'advance'));
   assert.ok(model.breadth && model.tenDay);
+  assert.ok(model.cycle && ['冰点', '退潮', '修复', '分歧', '发酵', '高潮', '震荡'].includes(model.cycle.label), 'emotion cycle phase present');
+  assert.ok(Number.isFinite(model.cycle.ztPct) && Number.isFinite(model.cycle.sealPct), 'emotion cycle percentile present');
   assert.equal(model.stats.breadthUp, snap.breadth.up);
   assert.ok(model.stats.marketAmount > 0, 'two-market turnover present');
   assert.equal(model.stats.hotCount, model.hotStocks.length);
@@ -167,6 +171,8 @@ try {
     assert.equal(await page.locator('.error-box').count(), 0);
     assert.ok((await page.locator('.market-breadth').innerText()).includes(String(snap.breadth.up)));
     assert.equal(await page.locator('.decade-teaser').count(), 1);
+    assert.equal(await page.locator('.cycle-strip').count(), 1);
+    assert.equal(await page.locator('[data-action="toggle-alerts"]').count(), 1);
   });
 
   await check('browser: all eight views mount', async () => {
@@ -188,6 +194,9 @@ try {
     assert.equal(await page.locator('.decade-tone .summary-cell').count(), 12);
     assert.equal(await page.locator('.style-row').count(), 4);
     assert.equal(await page.locator('.liq-summary').count(), 1);
+    assert.equal(await page.locator('.cycle-strip').count(), 1);
+    assert.ok((await page.locator('.sector-stats').first().innerText()).includes('3日'));
+    assert.ok((await page.locator('.sector-trend').count()) > 0);
     await page.locator('.gainer-row').first().click();
     await page.waitForSelector('.drawer-title');
     assert.ok((await page.locator('.drawer').innerText()).includes('10日涨幅'));

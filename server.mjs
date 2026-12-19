@@ -1396,4 +1396,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   });
 }
 
-export { main, refreshSnapshot, buildSnapshot, snapshot };
+export { main, refreshSnapshot, buildSnapshot, snapshot, loadInitialSnapshot, loadConceptCache };

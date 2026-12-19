@@ -24,6 +24,10 @@ import {
 } from './model.js';
 import { icon, logoMark } from './icons.js';
 
+// GitHub Pages 上由 GitHub Actions 定时生成 data/bootstrap.json；本地仍走实时 API。
+const STATIC_MODE = document.querySelector('meta[name="tide-static"]')?.content === 'true';
+function staticDataUrl(rel) { return new URL(`data/${rel}`, location.href).href; }
+
 /* ==========================================================================
    State & persistence
    ========================================================================== */
@@ -180,7 +184,7 @@ function currentPhase() {
 
 function isTradingNow() { return currentPhase().isLive; }
 
-function refreshInterval() { return isTradingNow() ? 30000 : 300000; }
+function refreshInterval() { return STATIC_MODE ? 300000 : (isTradingNow() ? 30000 : 300000); }
 
 function isWatched(code) {
   return state.watchlist.some((w) => w.code === code);
@@ -1046,7 +1050,7 @@ function renderLimitup() {
   const poolCounts = { zt: m.ztCount, zb: m.zbCount, dt: m.dtCount };
   const archiveStart = M.meta.archiveStartDate || calendar[0] || latest;
   const historical = !isLatest;
-  const dateControls = `
+  const dateControls = STATIC_MODE ? '<div class="date-nav" aria-label="交易日选择"><span class="result-count">云端快照 · 仅最新交易日</span></div>' : `
     <div class="date-nav" aria-label="交易日选择">
       <span class="result-count">交易日回看</span>
       <button type="button" class="icon-btn date-step" data-action="limit-date-prev" data-date="${esc(prevKey)}" ${!prevKey ? 'disabled' : ''} aria-label="上一交易日">${icon('chevronLeft', 16)}</button>
@@ -2187,7 +2191,10 @@ function symbolFromCodeClient(code) {
 }
 
 async function fetchBootstrapData(force = false) {
-  const res = await fetch(`/api/bootstrap${force ? '?force=1' : ''}`, { cache: 'no-store' });
+  const url = STATIC_MODE
+    ? staticDataUrl(`bootstrap.json?ts=${Date.now()}`)
+    : `/api/bootstrap${force ? '?force=1' : ''}`;
+  const res = await fetch(url, { cache: 'no-store' });
   let json = null;
   try { json = await res.json(); } catch {}
   if (!res.ok || !json?.ok || !json.data) throw new Error(json?.error || `数据服务返回 HTTP ${res.status}`);
@@ -2196,6 +2203,7 @@ async function fetchBootstrapData(force = false) {
 
 async function hydrateWatchQuotes() {
   if (!M) return;
+  if (STATIC_MODE) { state.watchQuotes.clear(); return; }
   const missing = state.watchlist.filter((w) => !M.allByCode.has(w.code));
   if (!missing.length) { state.watchQuotes.clear(); return; }
   const symbols = [...new Set(missing.map((w) => w.symbol || symbolFromCodeClient(w.code)).filter(Boolean))];
@@ -2214,9 +2222,9 @@ function renderBootError(err) {
   if (!view) return;
   view.innerHTML = `<div class="card"><div class="error-box">
     <div class="empty-icon">${icon('alert', 24)}</div>
-    <h3>还没有连上本地数据服务</h3>
+    <h3>${STATIC_MODE ? '云端数据快照还没有准备好' : '还没有连上本地数据服务'}</h3>
     <p>${esc(err?.message || String(err))}</p>
-    <p>请确认本地数据服务正在运行（默认端口 4780），再点下面的按钮重试。</p>
+    <p>${STATIC_MODE ? 'GitHub Actions 正在生成最新快照，稍等几分钟后再试。' : '请确认本地数据服务正在运行（默认端口 4780），再点下面的按钮重试。'}</p>
     <button type="button" class="primary-btn" data-action="retry-boot">再试一次</button>
   </div></div>`;
 }
@@ -2349,7 +2357,8 @@ function selectLimitDate(key) {
 
 async function fetchLimitDay(key, token = state.limit.requestToken) {
   try {
-    const res = await fetch(`/api/day?date=${encodeURIComponent(key)}`, { cache: 'no-store' });
+    const url = STATIC_MODE ? staticDataUrl(`day-${key}.json`) : `/api/day?date=${encodeURIComponent(key)}`;
+    const res = await fetch(url, { cache: 'no-store' });
     let json = null;
     try { json = await res.json(); } catch {}
     if (!res.ok || !json?.ok) throw new Error(json?.error || `数据服务返回 HTTP ${res.status}`);
